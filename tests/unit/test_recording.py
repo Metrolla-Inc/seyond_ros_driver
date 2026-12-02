@@ -1,5 +1,5 @@
-"""Unit tier: recording playback in the contract (RECORDING_FILE, RECORDING_FORMAT, RECORDING_LOOP,
-RECORDING_METADATA refused) and the start-up check of the pcap file against what the SDK's pcap
+"""Unit tier: recording playback in the contract (RECORDING_FILE, RECORDING_FORMAT, RECORDING_LOOP;
+RECORDING_METADATA, the angle table, is tests/unit/test_hv_table.py) and the start-up check of the pcap file against what the SDK's pcap
 reader (seyond_sdk/src/sdk_client/stage_client_read_pcap.cpp) can read. Every pcap is built here.
 """
 
@@ -198,15 +198,7 @@ def test_bad_loop(value):
     assert any(p.startswith("RECORDING_LOOP=") for p in refused(dict(REC, RECORDING_LOOP=value)))
 
 
-@pytest.mark.parametrize("value", ["", "/var/lib/metrolla/recordings/a.json", "0"])
-def test_metadata_refused_any_value(recordings, value):
-    put(recordings, GOOD)
-    problems = refused(dict(REC, RECORDING_METADATA=value))
-    assert len(problems) == 1 and problems[0].startswith("RECORDING_METADATA=") and "Ouster" in problems[0]
-    assert any(p.startswith("RECORDING_METADATA=") for p in refused(dict(LIVE, RECORDING_METADATA=value)))
-
-
-@pytest.mark.parametrize("name", ["RECORDING_FILE", "RECORDING_FORMAT", "RECORDING_LOOP"])
+@pytest.mark.parametrize("name", ["RECORDING_FILE", "RECORDING_FORMAT", "RECORDING_LOOP", "RECORDING_METADATA"])
 def test_empty_values(name):
     assert any(p.startswith(f"{name} is set but empty") for p in refused(dict(REC, **{name: ""})))
 
@@ -219,7 +211,7 @@ def test_recording_prefix_is_strict(name, hint):
     assert match, problems
     if hint:
         assert f"did you mean {hint}?" in match[0]
-    assert "RECORDING_METADATA" not in match[0]  # never listed as accepted
+    assert "RECORDING_METADATA" in match[0]  # accepted since the angle table (it was refused before)
 
 
 def test_bad_data_port_skips_the_file_check(recordings):
@@ -235,7 +227,8 @@ def test_good_file_facts(recordings):
     problems, facts = inspect(recordings, GOOD)
     assert problems == []
     assert facts == {"linktype": "1 (EN10MB)", "timestamps": "microsecond", "scanned_packets": 3,
-                     "scanned_whole_file": True, "udp_packets_to_data_port": 3}
+                     "scanned_whole_file": True, "udp_packets_to_data_port": 3, "data_type": None,
+                     "packet_types": {}}
 
 
 def test_nanosecond_pcap_is_read(recordings):
@@ -397,7 +390,8 @@ def test_check_json_reports_recording_mode(recordings, capsys):
     assert j["recording"] == {"file": DIR + "a.pcap", "format": "pcap", "loop": False, "stamps": "now",
                               "linktype": "1 (EN10MB)", "timestamps": "microsecond",
                               "scanned_packets": 3, "scanned_whole_file": True,
-                              "udp_packets_to_data_port": 3}
+                              "udp_packets_to_data_port": 3, "data_type": None, "packet_types": {},
+                              "hv_table": None}
     assert j["lidar"]["pcap_file"] == DIR + "a.pcap" and j["lidar"]["file_rewind"] == 0
     assert yaml.safe_load(j["config_yaml"])["lidars"][0]["lidar"] == j["lidar"]
     assert j["sources"]["RECORDING_FILE"] == "env" and j["sources"]["RECORDING_LOOP"] == "env"

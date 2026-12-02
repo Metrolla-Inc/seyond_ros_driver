@@ -12,7 +12,9 @@ outside the image, where there is no ROS.
 
 With RECORDING_FILE set (recording playback), the driver replays a classic pcap file under
 /var/lib/metrolla/recordings/ instead of a sensor and never contacts one; the file is checked here,
-before the driver starts, against what the SDK's pcap reader can read (see inspect_recording).
+before the driver starts, against what the SDK's pcap reader can read (see inspect_recording). A
+recording of compact (sphere) data also needs the sensor's angle table, RECORDING_METADATA (see
+check_hv_table).
 
 Subcommands:
   run            validate, write the configuration, exec the driver (the default)
@@ -26,6 +28,7 @@ unknown command).
 from __future__ import annotations
 
 import difflib
+import hashlib
 import ipaddress
 import json
 import os
@@ -81,6 +84,17 @@ SDK_MAX_CAPLEN = 65536
 PCAP_HEADER = struct.Struct("<IHHiIII")  # PcapHeader (24 B), read in host order (little-endian)
 PCAP_RECORD = struct.Struct("<QII")  # PcapPktHeader (16 B): ts (unused by the SDK), caplen, len
 LINKTYPES = {1: "EN10MB", 113: "LINUX_SLL"}  # the only two read_next_packet_ handles
+# Point-cloud packet types (enum InnoItemType, inno_lidar_packet.h; the byte at offset 38 of an
+# InnoDataPacket, whose first two bytes are kInnoMagicNumberDataPacket 0x176A, little-endian). The
+# driver (driver_lidar.cc convert_and_parse) converts CHECK_SPHERE_POINTCLOUD_DATA types to XYZ and
+# takes CHECK_XYZ_POINTCLOUD_DATA types as they are; of the sphere types, the compact ones
+# (CHECK_CO_SPHERE_POINTCLOUD_DATA) carry no angles: their blocks index the sensor's angle table.
+# The others carry their angles in the block header and need no table.
+DATA_MAGIC = b"\x6a\x17"
+COMPACT_TYPES = {13: "Robin-W", 16: "Robin-ELITE", 19: "Robin-E2X", 22: "Hummingbird", 25: "Robin-E2"}
+SPHERE_TYPES = {1: "Falcon", 7: "Robin-W", 9: "Falcon-K2"}
+XYZ_TYPES = {4: "Falcon", 8: "Robin-W", 10: "Falcon-K2", 15: "Robin-ELITE", 18: "Robin-E2X",
+             21: "Hummingbird", 24: "Robin-E2"}
 
 CONTRACT_SWITCH = "METROLLA_DRIVER_CONTRACT"
 CONTRACT_VERSIONS = ("1",)
@@ -128,10 +142,10 @@ def model_list() -> str:
 REQUIRED = ("LIDAR_MODEL", "SENSOR_IP")
 OPTIONAL = ("SENSOR_ID", "DATA_PORT", "DEVICE_PORT", "HOST_IP", "FRAME_ID", "POINTCLOUD_TOPIC",
             "TIME_MODE", "PUBLISH_SCAN", "SEYOND_RUN_DIR", "RECORDING_FILE", "RECORDING_FORMAT",
-            "RECORDING_LOOP", "RECORDING_STAMPS")
+            "RECORDING_LOOP", "RECORDING_STAMPS", "RECORDING_METADATA")
 COMPAT = ("DUAL_LIDAR",)  # this image's legacy dual flag: only false in contract mode
-# Names of the shared recording contract that this image refuses (always, any value).
-NOT_HERE = ("RECORDING_METADATA",)
+# Names of the shared contract that this image refuses (always, any value): none today.
+NOT_HERE: tuple[str, ...] = ()
 KNOWN = REQUIRED + OPTIONAL + COMPAT + NOT_HERE
 ALIASES = {"LIDAR_IP": "SENSOR_IP", "LIDAR_IPS": "SENSOR_IP", "DEVICE_IP": "SENSOR_IP",
            "LIDAR_TYPE": "LIDAR_MODEL", "SENSOR_MODEL": "LIDAR_MODEL", "FRAME_TOPIC": "POINTCLOUD_TOPIC",
@@ -158,6 +172,8 @@ ACCEPTED = {
     "RECORDING_LOOP": "1 (loop, the default) or 0 (play once), with RECORDING_FILE",
     "RECORDING_STAMPS": "now (host time with the recorded spacing, the default) or recorded, with "
                         "RECORDING_FILE",
+    "RECORDING_METADATA": f"the absolute path of the sensor's angle table under {RECORDINGS_DIR} "
+                          "(sensor-tool get-hv-table), with RECORDING_FILE",
 }
 
 _PORT_RE = re.compile(r"[1-9][0-9]{0,4}")
@@ -178,6 +194,8 @@ class Recording:
     loop: bool
     stamps: str = "now"  # now: host clock, recorded spacing; recorded: the packets' own time
     facts: dict = field(default_factory=dict)  # what the start-up check found in the file
+    hv_table: str | None = None  # RECORDING_METADATA: the sensor's angle table (hv_table_file)
+    hv_facts: dict = field(default_factory=dict)  # what the start-up check found in the table
 
 
 @dataclass
@@ -219,6 +237,20 @@ def shown(value: str) -> str:
     if text.isprintable() and text.isascii():
         return "'" + text + "'"
     return ascii(text)
+
+
+def _recording_path(name: str, value: str, problems: list[str], example: str) -> bool:
+    """The path rules of RECORDING_FILE and RECORDING_METADATA (the file itself is checked later)."""
+    if not _RECORDING_RE.fullmatch(value) or any(part in (".", "..") for part in value.split("/")):
+        problems.append(f"{name}={shown(value)} is not a recording path; accepted: an absolute path "
+                        f"under {RECORDINGS_DIR} of letters, digits, '_', '.', '-' and '/', without "
+                        f"'.' or '..' components, for example {RECORDINGS_DIR}{example}")
+        return False
+    if len(value) > MAX_RECORDING_PATH:
+        problems.append(f"{name}={shown(value)} is {len(value)} characters long; accepted: a path of "
+                        f"at most {MAX_RECORDING_PATH} characters (the driver's limit)")
+        return False
+    return True
 
 
 def _ipv4(name: str, value: str, problems: list[str], what: str) -> ipaddress.IPv4Address | None:
@@ -429,18 +461,7 @@ def parse(env: Mapping[str, str]) -> Settings:
     rec_loop = get("RECORDING_LOOP")
     path_ok = False
     if rec_file:
-        if not _RECORDING_RE.fullmatch(rec_file) or \
-                any(part in (".", "..") for part in rec_file.split("/")):
-            problems.append(f"RECORDING_FILE={shown(rec_file)} is not a recording path; accepted: an "
-                            f"absolute path under {RECORDINGS_DIR} of letters, digits, '_', '.', '-' "
-                            "and '/', without '.' or '..' components, for example "
-                            f"{RECORDINGS_DIR}dock_west.pcap")
-        elif len(rec_file) > MAX_RECORDING_PATH:
-            problems.append(f"RECORDING_FILE={shown(rec_file)} is {len(rec_file)} characters long; "
-                            f"accepted: a path of at most {MAX_RECORDING_PATH} characters (the "
-                            "driver's limit)")
-        else:
-            path_ok = True
+        path_ok = _recording_path("RECORDING_FILE", rec_file, problems, "dock_west.pcap")
     fmt = None
     if rec_format and not recording_mode:
         problems.append(f"RECORDING_FORMAT={shown(rec_format)} is set without RECORDING_FILE; "
@@ -481,16 +502,26 @@ def parse(env: Mapping[str, str]) -> Settings:
                             "back in time at a loop; the default) or recorded (the packets' own time)")
         else:
             stamps = rec_stamps.lower()
-    if "RECORDING_METADATA" in env:
-        problems.append(f"RECORDING_METADATA={shown(env['RECORDING_METADATA'])} is not used by this "
-                        "image (Ouster recordings only: a Seyond recording carries what the driver "
-                        "needs in its own packets); accepted: unset")
+    # RECORDING_METADATA: the sensor's angle table, which compact (sphere) data needs.
+    rec_table = get("RECORDING_METADATA")
+    table_facts = None
+    if rec_table and not recording_mode:
+        problems.append(f"RECORDING_METADATA={shown(rec_table)} is set without RECORDING_FILE; "
+                        "accepted: unset, or together with RECORDING_FILE")
+    elif rec_table and _recording_path("RECORDING_METADATA", rec_table, problems, "dock_west.hvtable"):
+        found, table_facts = inspect_hv_table(rec_table)
+        problems += found
+        table_facts = None if found else table_facts
     if path_ok and fmt:
         recording = Recording(file=rec_file, format=fmt, loop=loop, stamps=stamps)
         if data_port is not None:
             found, facts = inspect_recording(rec_file, data_port)
             problems += found
             recording.facts = facts
+            if not found:
+                problems += compact_needs_table(rec_file, facts, rec_table, table_facts)
+        if rec_table and table_facts is not None:
+            recording.hv_table, recording.hv_facts = rec_table, table_facts
 
     # Unknown variables under this image's prefixes.
     for name in sorted(env):
@@ -556,30 +587,40 @@ def _ip_offset(linktype: int, frame: bytes) -> int | None:
     return 16 if hatype == 1 and protocol == 0x0800 else None
 
 
-def inspect_recording(path: str, data_port: int, limit: int = SCAN_BYTES) -> tuple[list[str], dict]:
-    """Problems with the recording at path (one line each, naming RECORDING_FILE), and what the
-    check found. Reads the header and records up to `limit` bytes into the file."""
-    name = f"RECORDING_FILE={shown(path)}"
+def _open_checked(name: str, path: str, what: str):
+    """(problem or None, open binary handle, os.stat_result) for a file under RECORDINGS_DIR: it
+    exists, is no link out of the directory, is a regular file and can be read."""
     fs_path = _fs_path(path)
     root = os.path.realpath(RECORDINGS_FS_ROOT)
     real = os.path.realpath(fs_path)
     if not os.path.lexists(fs_path):
-        return [f"{name} does not exist; accepted: a pcap file mounted at {RECORDINGS_DIR} (for "
-                "example a read-only bind mount of the host's recordings directory)"], {}
+        return (f"{name} does not exist; accepted: {what} mounted at {RECORDINGS_DIR} (for "
+                "example a read-only bind mount of the host's recordings directory)"), None, None
     if not real.startswith(root.rstrip("/") + "/"):
-        return [f"{name} is a link out of {RECORDINGS_DIR}; accepted: a file inside it"], {}
+        return f"{name} is a link out of {RECORDINGS_DIR}; accepted: a file inside it", None, None
     try:
         info = os.stat(real)
     except OSError as exc:
-        return [f"{name} cannot be read ({exc.strerror}) as uid {os.getuid()}; accepted: a regular "
-                "file readable by the driver's user"], {}
+        return (f"{name} cannot be read ({exc.strerror}) as uid {os.getuid()}; accepted: a regular "
+                "file readable by the driver's user"), None, None
     if not stat.S_ISREG(info.st_mode):
-        return [f"{name} is not a regular file; accepted: a pcap file"], {}
+        return f"{name} is not a regular file; accepted: {what}", None, None
     try:
         handle = open(real, "rb")
     except OSError as exc:
-        return [f"{name} cannot be read ({exc.strerror}) as uid {os.getuid()}; accepted: a regular "
-                "file readable by the driver's user (for example mode 0644)"], {}
+        return (f"{name} cannot be read ({exc.strerror}) as uid {os.getuid()}; accepted: a regular "
+                "file readable by the driver's user (for example mode 0644)"), None, None
+    return None, handle, info
+
+
+def inspect_recording(path: str, data_port: int, limit: int = SCAN_BYTES) -> tuple[list[str], dict]:
+    """Problems with the recording at path (one line each, naming RECORDING_FILE), and what the
+    check found. Reads the header and records up to `limit` bytes into the file."""
+    name = f"RECORDING_FILE={shown(path)}"
+    problem, handle, info = _open_checked(name, path, "a pcap file")
+    if problem:
+        return [problem], {}
+    types: Counter[int] = Counter()
     with handle:
         header = handle.read(PCAP_HEADER.size)
         kind, resolution = MAGICS.get(header[:4], ("unknown", ""))
@@ -636,11 +677,14 @@ def inspect_recording(path: str, data_port: int, limit: int = SCAN_BYTES) -> tup
                 to_data += 1
                 if len(frame) < ip + struct.unpack_from("!H", frame, ip + 2)[0]:
                     truncated += 1
+                payload = ip + ihl + 8  # a first fragment holds the packet's header
+                if frame[payload:payload + 2] == DATA_MAGIC and len(frame) > payload + 38:
+                    types[frame[payload + 38]] += 1
     whole = scanned + PCAP_HEADER.size >= info.st_size
     where = "" if whole else f" in its first {scanned // (1024 * 1024)} MiB"
     facts = {"linktype": f"{linktype} ({LINKTYPES[linktype]})", "timestamps": resolution,
              "scanned_packets": packets, "scanned_whole_file": whole,
-             "udp_packets_to_data_port": to_data}
+             "udp_packets_to_data_port": to_data, **data_type(types)}
     if oversize:
         return [f"{name}: record {oversize[0]} is {oversize[1]} bytes long; the driver's reader holds "
                 f"at most {SDK_MAX_CAPLEN} bytes per record (a capture with a larger snap length "
@@ -656,6 +700,119 @@ def inspect_recording(path: str, data_port: int, limit: int = SCAN_BYTES) -> tup
                 "captured cut short (snap length below the packet size); the driver would read past "
                 "them. Record with tcpdump -s 0"], facts
     return [], facts
+
+
+def data_type(types: Counter) -> dict:
+    """What the data packets to DATA_PORT are: compact sphere (needs the angle table), sphere, xyz,
+    or None when none of them is a point-cloud packet the driver converts."""
+    counts = {kind: sum(n for t, n in types.items() if t in table)
+              for kind, table in (("compact sphere", COMPACT_TYPES), ("sphere", SPHERE_TYPES),
+                                  ("xyz", XYZ_TYPES))}
+    kind = next((k for k, n in counts.items() if n), None)
+    return {"data_type": kind, "packet_types": {str(t): n for t, n in sorted(types.items())}}
+
+
+# --------------------------------------------------------------------------------------------
+# The sensor's angle table (RECORDING_METADATA, rendered as hv_table_file). A compact packet's blocks
+# carry a polygon angle and a scan line, and the SDK takes each point's angles from this table
+# (inno_lidar_packet_utils.h get_block_full_angles). A live driver fetches it once over HTTP,
+# GET /command/?get_anglehv_table on TCP 8010 (lidar_client_communication.cpp get_anglehv_table);
+# the reply body is one InnoDataPacket of an angle-table type, and sensor-tool get-hv-table saves
+# it as it is. driver_lidar.cc reads hv_table_file into anglehv_table_ as raw bytes, without a check,
+# and inno_lidar_convert_to_xyz_pointcloud2 reads the table at payload + 10 (InnoAngleHVTable:
+# version 2 B, id 8 B, then AngleHV table[...]). So the file is checked here as the SDK checks a
+# table packet (inno_lidar_packet_utils.cpp check_data_packet: CRC32C of the common header) and for
+# what the converter reads. The same function is in docker/sensor_tool.py (a test keeps them equal).
+# --------------------------------------------------------------------------------------------
+
+HV_TABLE_HEADER = 70  # sizeof(InnoDataPacket)
+HV_TABLE_MAX = 2000000  # kInnoAngleHVTableMaxSize: the SDK's buffer for a table
+# Table packet type (CHECK_ANGLEHV_TABLE_DATA) -> (the sensor, the payload struct's size, the compact
+# type it serves). Payload: version 2 + id 8 + AngleHV (4 B) [facets 4][kPolygonTableSize 65][sets]
+# [receivers 8] + reserved 512 (Hummingbird: AngleHV [192][256]).
+HV_TABLE_TYPES = {100: ("Robin-W", 10 + 4 * 65 * 6 * 8 * 4 + 512, 13),
+                  101: ("Robin-ELITE", 10 + 4 * 65 * 12 * 8 * 4 + 512, 16),
+                  103: ("Hummingbird", 10 + 192 * 256 * 4 + 512, 22),
+                  104: ("Robin-E2X", 10 + 4 * 65 * 24 * 8 * 4 + 512, 19),
+                  105: ("Robin-E2", 10 + 4 * 65 * 48 * 8 * 4 + 512, 25)}
+_CRC32C_TABLE: list[int] = []
+
+
+def check_hv_table(data: bytes):
+    """(None, facts) when `data` is an angle table as the sensor sends it and the SDK reads it, else
+    (what is wrong, facts). The rules, by byte offset (little-endian): 0-1 magic 0x176A; 10-13 the
+    packet's size, equal to the file's; 38 the packet type, an angle table (100 Robin-W, 101
+    Robin-ELITE, 103 Hummingbird, 104 Robin-E2X, 105 Robin-E2); the size at least 70 + that
+    model's table and at most 2000000; 6-9 the CRC32C (Castagnoli, start and final xor 0xffffffff)
+    of bytes 0-5 and 10 to the end."""
+    facts = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    if len(data) < HV_TABLE_HEADER:
+        return f"is {len(data)} bytes, shorter than the {HV_TABLE_HEADER}-byte header of an angle table", facts
+    if data[0:2] != b"\x6a\x17":
+        return (f"is not an angle table: it starts {data[0:2].hex(' ')}, not the SDK's packet magic "
+                "6a 17 (0x176A)"), facts
+    size, kind = struct.unpack_from("<I", data, 10)[0], data[38]
+    facts.update(type=kind, version=f"{data[70]}.{data[71]}" if len(data) >= 72 else None)
+    if kind not in HV_TABLE_TYPES:
+        return (f"is a packet of type {kind}, not an angle table (types: "
+                + ", ".join(f"{t} {m}" for t, (m, _, _) in HV_TABLE_TYPES.items()) + ")"), facts
+    model, payload, _ = HV_TABLE_TYPES[kind]
+    facts["model"] = model
+    if size != len(data):
+        return f"says it is {size} bytes long and is {len(data)} bytes (cut short or padded)", facts
+    if not HV_TABLE_HEADER + payload <= size <= HV_TABLE_MAX:
+        return (f"is {size} bytes; a {model} angle table (type {kind}) is at least "
+                f"{HV_TABLE_HEADER + payload} and at most {HV_TABLE_MAX} bytes"), facts
+    if not _CRC32C_TABLE:
+        for i in range(256):
+            c = i
+            for _ in range(8):
+                c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+            _CRC32C_TABLE.append(c)
+    crc = 0xFFFFFFFF
+    for chunk in (data[0:6], memoryview(data)[10:size]):
+        for b in chunk:
+            crc = _CRC32C_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    if crc ^ 0xFFFFFFFF != struct.unpack_from("<I", data, 6)[0]:
+        return "fails its checksum (CRC32C of the packet): damaged, or not the bytes the sensor sent", facts
+    return None, facts
+
+
+def inspect_hv_table(path: str) -> tuple[list[str], dict]:
+    """Problems with the angle table at path (one line, naming RECORDING_METADATA) and its facts."""
+    name = f"RECORDING_METADATA={shown(path)}"
+    problem, handle, _ = _open_checked(name, path, "the sensor's angle table (sensor-tool get-hv-table)")
+    if problem:
+        return [problem], {}
+    with handle:
+        data = handle.read(HV_TABLE_MAX + 1)
+    problem, facts = check_hv_table(data)
+    if problem:
+        return [f"{name} {problem}; accepted: the file sensor-tool get-hv-table saves from the sensor "
+                "that made the recording"], facts
+    return [], facts
+
+
+def compact_needs_table(rec_file: str, facts: dict, table: str | None, table_facts: dict | None) -> list[str]:
+    """Compact (sphere) data needs the sensor's angle table, of the recording's model."""
+    if facts.get("data_type") != "compact sphere":
+        return []
+    counts = {int(t): n for t, n in facts["packet_types"].items() if int(t) in COMPACT_TYPES}
+    kind = max(counts, key=lambda t: counts[t])
+    if not table:
+        return [f"RECORDING_FILE={shown(rec_file)} is compact (sphere) data ({counts[kind]} {COMPACT_TYPES[kind]} "
+                f"compact packets, type {kind}), which needs the sensor's angle table: RECORDING_METADATA=<file "
+                f"saved with sensor-tool get-hv-table> (under {RECORDINGS_DIR}, from the sensor that made the "
+                "recording)"]
+    if table_facts is None:
+        return []  # the table itself was refused
+    wanted = next(t for t, (_, _, serves) in HV_TABLE_TYPES.items() if serves == kind)
+    if table_facts["type"] != wanted:
+        return [f"RECORDING_METADATA={shown(table)} is a {table_facts['model']} angle table (type "
+                f"{table_facts['type']}), and RECORDING_FILE holds {COMPACT_TYPES[kind]} compact data (type "
+                f"{kind}), which needs a {HV_TABLE_TYPES[wanted][0]} table (type {wanted}); accepted: the "
+                "table of the sensor that made the recording"]
+    return []
 
 
 # --------------------------------------------------------------------------------------------
@@ -705,6 +862,10 @@ def lidar_parameters(s: Settings) -> list[tuple[str, object]]:
         # packets' own timestamps; file_rewind -1 = loop for ever, 0 = play once.
         from_env["pcap_file"] = s.recording.file
         from_env["file_rewind"] = -1 if s.recording.loop else 0
+        if s.recording.hv_table:
+            # DriverLidar's constructor reads the file into anglehv_table_ (driver_lidar.cc), so the
+            # driver never asks for the table (which a recording cannot answer).
+            from_env["hv_table_file"] = s.recording.hv_table
     params = [(k, from_env[k] if v is ENV_SET or k in from_env else v) for k, v in LIDAR_PARAMS]
     if s.recording:
         # Metrolla key (driver_lidar.h, ros2_driver_adapter.hpp frameStampNs), only in recording
@@ -737,9 +898,15 @@ def render(s: Settings) -> str:
     if s.host_ip:
         lines.append(f"# HOST_IP {s.host_ip}: checked against SENSOR_IP; the driver does not use it")
     if s.recording:
+        stamps = ("stamped with this host's clock, keeping the recorded spacing" if s.recording.stamps == "now"
+                  else "stamped with the recorded time")
         lines.append(f"# RECORDING_FILE {s.recording.file} ({s.recording.format}, "
                      f"{'in a loop' if s.recording.loop else 'once'}): played instead of a sensor; "
-                     "no sensor is contacted, the clouds carry the recorded time.")
+                     f"no sensor is contacted, the clouds are {stamps}.")
+        if s.recording.hv_table:
+            lines.append(f"# RECORDING_METADATA {s.recording.hv_table}: the sensor's angle table "
+                         f"({s.recording.hv_facts['model']}, type {s.recording.hv_facts['type']}) for its "
+                         "compact data.")
     lines.append("common:")
     for name, value in COMMON_PARAMS:
         lines.append(f"  {name}: {yaml_scalar(value)}")
@@ -769,7 +936,9 @@ def describe(s: Settings) -> dict:
         "host_ip": s.host_ip,
         "recording": None if not s.recording else {
             "file": s.recording.file, "format": s.recording.format, "loop": s.recording.loop,
-            "stamps": s.recording.stamps, **s.recording.facts},
+            "stamps": s.recording.stamps, **s.recording.facts,
+            "hv_table": None if not s.recording.hv_table else {
+                "file": s.recording.hv_table, **s.recording.hv_facts}},
         "argv": node_argv(s),
         "sources": dict(sorted(s.sources.items())),
     }

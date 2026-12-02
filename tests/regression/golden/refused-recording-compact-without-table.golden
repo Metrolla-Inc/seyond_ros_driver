@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+seyond-driver: refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/robin-w-compact.pcap' is compact (sphere) data (6 Robin-W compact packets, type 13), which needs the sensor's angle table: RECORDING_METADATA=<file saved with sensor-tool get-hv-table> (under /var/lib/metrolla/recordings/, from the sensor that made the recording)

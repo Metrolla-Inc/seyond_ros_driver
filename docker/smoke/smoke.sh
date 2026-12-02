@@ -15,7 +15,9 @@
 #      (UDP/IPv4/Ethernet to port 8010) mounted at /var/lib/metrolla/recordings, the image run with
 #      RECORDING_FILE and no SENSOR_IP, same restrictions but --network none (nothing to contact);
 #      PointCloud2 checked on the live topic (host-time stamps across a loop; RECORDING_STAMPS=recorded
-#      gives the recorded times), no socket on the sensor's ports. A pcapng is refused.
+#      gives the recorded times), no socket on the sensor's ports. A pcapng is refused. Then compact
+#      (sphere) data, as a real Robin-W sends, with its angle table (RECORDING_METADATA): clouds in the
+#      table's field of view and no "Compact Table failed" line; without the table it is refused.
 #   6. sensor-tool: in the image, run with the host's options; a usage error and set-dest
 #      (unsupported on a Seyond) each print one JSON object. Nothing is contacted.
 set -euo pipefail
@@ -34,7 +36,7 @@ ok() { echo "ok: $*"; }
 # expect MESSAGE COMMAND...: ok when the command succeeds, a failure otherwise.
 expect() { local msg=$1; shift; if "$@"; then ok "$msg"; else fail "$msg"; fi; }
 cleanup() {
-    docker rm -f "$NAME" "$NAME-replay" "$NAME-replay2" >/dev/null 2>&1 || true
+    docker rm -f "$NAME" "$NAME-replay" "$NAME-replay2" "$NAME-compact" >/dev/null 2>&1 || true
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -246,6 +248,45 @@ expect "a pcapng recording is refused, exit 1 ($code)" test "$code" = 1
 expect "the refusal is one line naming RECORDING_FILE and editcap" \
     bash -c "test \$(wc -l < '$WORK/pcapng.err') = 1 && grep -q \"refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/robin-w.pcapng' is a pcapng file.*editcap -F pcap\" '$WORK/pcapng.err'"
 
+echo "== 5b. compact (sphere) recording with the sensor's angle table (RECORDING_METADATA), no network"
+python3 "$HERE/fake_seyond.py" "$WORK/rec/robin-w-compact.pcap" --format pcap --port 8010 --frames 100 \
+    --data compact --hv-table "$WORK/rec/robin-w.hvtable"
+chmod 0644 "$WORK/rec/robin-w-compact.pcap" "$WORK/rec/robin-w.hvtable"
+COMPACT_ENV=(-e METROLLA_DRIVER_CONTRACT=1 -e LIDAR_MODEL=robin-w -e SENSOR_ID=west -e FRAME_ID=seyond_west
+             -e RECORDING_FILE=/var/lib/metrolla/recordings/robin-w-compact.pcap -e RECORDING_FORMAT=pcap)
+TABLE_ENV=(-e RECORDING_METADATA=/var/lib/metrolla/recordings/robin-w.hvtable)
+docker run -d --name "$NAME-compact" "${NONET[@]}" "${COMPACT_ENV[@]}" "${TABLE_ENV[@]}" "$IMAGE" > /dev/null
+set +e
+# Compact points are converted with the table: 10 m (+- the SDK's own Robin-W position corrections,
+# int8 millimetres per axis) and inside the synthetic table's 55 x 12.5 degrees.
+docker run --rm --network "container:$NAME-compact" --ipc host --user 97000:97000 --read-only --tmpfs /tmp \
+    --cap-drop ALL --security-opt no-new-privileges:true -e ROS_LOCALHOST_ONLY=1 -e ROS_HOME=/tmp/ros \
+    -v "$HERE:/smoke:ro" --entrypoint bash "$IMAGE" -c \
+    'source /opt/ros/jazzy/setup.bash && python3 /smoke/check_cloud.py /west/iv_points seyond_west --clouds 30 --timeout 60 --stamps now --min-points 1500 --tolerance 0.1 --fov 56 14' \
+    > "$WORK/check-compact.json"
+code=$?
+set -e
+cat "$WORK/check-compact.json"
+expect "30 PointCloud2 from compact data converted with RECORDING_METADATA's table, --network none (exit $code)" test "$code" = 0
+docker exec "$NAME-compact" cat /tmp/seyond/config.yaml > "$WORK/compact-actual.yaml"
+expect "the render reads the table: hv_table_file" \
+    grep -qx '      hv_table_file: "/var/lib/metrolla/recordings/robin-w.hvtable"' "$WORK/compact-actual.yaml"
+docker logs "$NAME-compact" > "$WORK/compact.log" 2>&1
+grep -E "seyond-driver:|Compact Table|hv_table|get first frame" "$WORK/compact.log" | head -8 || true
+expect "no 'Get Generic Compact Table failed' line" bash -c "! grep -q 'Compact Table failed' '$WORK/compact.log'"
+docker stop -t 10 "$NAME-compact" > /dev/null
+code=$(docker inspect -f '{{.State.ExitCode}}' "$NAME-compact")
+expect "compact playback stopped by SIGTERM, not SIGKILL (exit $code)" test "$code" != 137
+docker rm -f "$NAME-compact" > /dev/null
+set +e
+docker run --rm "${NONET[@]}" "${COMPACT_ENV[@]}" "$IMAGE" > /dev/null 2> "$WORK/compact.err"
+code=$?
+set -e
+cat "$WORK/compact.err"
+expect "compact data without RECORDING_METADATA is refused, exit 1 ($code)" test "$code" = 1
+expect "the refusal is one line naming the angle table and sensor-tool get-hv-table" \
+    bash -c "test \$(wc -l < '$WORK/compact.err') = 1 && grep -q \"refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/robin-w-compact.pcap' is compact (sphere) data.*RECORDING_METADATA=<file saved with sensor-tool get-hv-table>\" '$WORK/compact.err'"
+
 # ---------------------------------------------------------------------------------------------
 echo "== 6. sensor-tool is in the image and answers as the host runs it"
 # The host's own options (metrolla-edge, sensor.program). Neither run contacts anything: a usage
@@ -273,6 +314,7 @@ expect "sensor-tool: set-dest is unsupported, exit 3, nothing contacted" \
 if [[ $FAILED != 0 ]]; then
     echo "== contract driver log"; cat "$WORK/driver.log"
     if [[ -f "$WORK/replay.log" ]]; then echo "== recording playback log"; cat "$WORK/replay.log"; fi
+    if [[ -f "$WORK/compact.log" ]]; then echo "== compact playback log"; head -200 "$WORK/compact.log"; fi
     echo "SMOKE FAILED"
     exit 1
 fi

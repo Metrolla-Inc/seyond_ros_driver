@@ -3,3 +3,4 @@ exit 1
 --- stderr
 seyond-driver: refusing to start: RECORDING_FORMAT='pcap' is set without RECORDING_FILE; accepted: unset, or together with RECORDING_FILE
 seyond-driver: refusing to start: RECORDING_LOOP='1' is set without RECORDING_FILE; accepted: unset, or together with RECORDING_FILE
+seyond-driver: refusing to start: RECORDING_METADATA='/var/lib/metrolla/recordings/robin-w.hvtable' is set without RECORDING_FILE; accepted: unset, or together with RECORDING_FILE

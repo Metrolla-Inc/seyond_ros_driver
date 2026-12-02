@@ -3,7 +3,7 @@ exit 0
 # Rendered from the environment by the seyond-driver image (METROLLA_DRIVER_CONTRACT=1); do not edit.
 # LIDAR_MODEL Robin-W: the SDK identifies the sensor from its packets.
 # TIME_MODE sensor: clouds carry the sensor's own time (the driver has no host-time option); the sensor must be synchronised that way, this image does not program it.
-# RECORDING_FILE /var/lib/metrolla/recordings/robin-w.pcap (pcap, in a loop): played instead of a sensor; no sensor is contacted, the clouds carry the recorded time.
+# RECORDING_FILE /var/lib/metrolla/recordings/robin-w.pcap (pcap, in a loop): played instead of a sensor; no sensor is contacted, the clouds are stamped with this host's clock, keeping the recorded spacing.
 common:
   log_level: "info"
   fusion_enable: false
