@@ -684,7 +684,7 @@ def test_it_is_standard_library_python_started_isolated():
     text = TOOL.read_text()
     assert text.startswith("#!/usr/bin/python3 -I\n") and TOOL.stat().st_mode & 0o111
     imports = {line.split()[1].split(".")[0] for line in text.splitlines() if line.startswith(("import ", "from "))}
-    assert imports <= {"__future__", "argparse", "http", "ipaddress", "json", "re", "socket", "sys", "time"}
+    assert imports <= {"__future__", "argparse", "hashlib", "http", "ipaddress", "json", "os", "re", "socket", "struct", "sys", "time"}
 
 
 def test_the_image_installs_it_where_the_host_looks():

@@ -456,6 +456,15 @@ int32_t DriverLidar::pcap_playback_process() {
     inno_log_error("FATAL: Lidar %s invalid handle", param_.lidar_name.c_str());
     return -1;
   }
+  // Metrolla: give the SDK the table read from hv_table_file too. Otherwise its deliver stage tries
+  // (and fails) to fetch one for every compact packet, allocating 2 MB each time.
+  if (anglehv_table_init_ && anglehv_table_.size() >= sizeof(InnoDataPacket) &&
+      anglehv_table_.size() <= kInnoAngleHVTableMaxSize &&
+      reinterpret_cast<const InnoDataPacket *>(anglehv_table_.data())->common.size == anglehv_table_.size()) {
+    if (inno_lidar_set_anglehv_table(lidar_handle_, reinterpret_cast<const InnoDataPacket *>(anglehv_table_.data())) != 0) {
+      inno_log_warning("%s, the SDK did not take hv_table_file (checksum)", param_.lidar_name.c_str());
+    }
+  }
   return 0;
 }
 
@@ -470,13 +479,27 @@ int32_t DriverLidar::lidar_data_callback(const InnoDataPacket *pkt) {
   }
 
   if (CHECK_CO_SPHERE_POINTCLOUD_DATA(pkt->type) && (!anglehv_table_init_)) {
-    anglehv_table_.resize(kInnoAngleHVTableMaxSize);
-    int32_t ret = inno_lidar_get_anglehv_table(lidar_handle_, reinterpret_cast<InnoDataPacket*>(anglehv_table_.data()));
+    // Metrolla: only a live sensor can be asked for the table; a file source has no connection, so
+    // asking again for every packet cannot succeed (and logged ~1,900 lines/s). Set hv_table_file.
+    int32_t ret = -1;
+    if (param_.pcap_file.empty() && param_.inno_pc_file.empty()) {
+      anglehv_table_.resize(kInnoAngleHVTableMaxSize);
+      ret = inno_lidar_get_anglehv_table(lidar_handle_, reinterpret_cast<InnoDataPacket*>(anglehv_table_.data()));
+    }
     if (ret == 0) {
       anglehv_table_init_ = true;
       inno_log_info("%s, Get Generic Compact Table", param_.lidar_name.c_str());
     } else {
-      inno_log_error("%s, Get Generic Compact Table failed", param_.lidar_name.c_str());
+      // Metrolla: the error once, then at most once per 10 s with a count.
+      table_failures_++;
+      const auto now = std::chrono::steady_clock::now();
+      if (table_failures_ == 1 || now - table_failure_logged_ >= std::chrono::seconds(10)) {
+        table_failure_logged_ = now;
+        inno_log_error("%s, Get Generic Compact Table failed (%llu compact packets without the table so far%s)",
+                       param_.lidar_name.c_str(), static_cast<unsigned long long>(table_failures_),
+                       param_.pcap_file.empty() && param_.inno_pc_file.empty()
+                           ? "" : "; a recording carries no angle table: set hv_table_file");
+      }
     }
   }
 

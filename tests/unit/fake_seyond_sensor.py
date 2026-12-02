@@ -7,7 +7,8 @@ choices of this file, made so that every branch of the tool is run.
   empty line. `get_network`, `get_i_config time`, `get_status`, `set_i_config time <key> <value>`,
   `set_network` in both forms, `reboot 1`. Anything else: `Invalid command`.
 - TCP `http_port` (8010 on a sensor): `GET /command/?get_sn`, `get_model`, `get_fw_version`,
-  `get_udp_ports_ip`. A `set_` request is recorded and answered 200: the tests assert none came.
+  `get_udp_ports_ip`, and `get_anglehv_table` (the bytes of `table`, binary; 404 when None). A
+  `set_` request is recorded and answered 200: the tests assert none came.
 
 `received` is every command line, `requests` every HTTP path, `connections` and `max_open` count
 the command connections. `apply` says what the fake does with an accepted `set_network`:
@@ -43,7 +44,7 @@ class FakeSeyond:
                  automotive: int | None = 1, stamping: int | None = 1, time_config: int = 0, network_reply: str = "labelled",
                  numbers: bool = True, strings: bool = True, apply: str = "live", takes_time: bool = True, reboots: bool = True,
                  udp: str = "8010,8010,8010,127.0.0.1", on_set_network=None, sources: str | None = None,
-                 ntp_answers: bool = True) -> None:
+                 ntp_answers: bool = True, table: bytes | None = None) -> None:
         self.ip, self.serial, self.model, self.firmware = ip, serial, model, firmware
         self.command_port, self.http_port = ports or free_ports()
         self.live = {"ip": ip, "netmask": netmask, "gateway": gateway or "0.0.0.0"}
@@ -56,6 +57,7 @@ class FakeSeyond:
         self.time_config, self.network_reply, self.udp = time_config, network_reply, udp
         self.numbers, self.strings, self.apply, self.takes_time, self.reboots = numbers, strings, apply, takes_time, reboots
         self.on_set_network = on_set_network
+        self.table = table
         self.received: list = []
         self.requests: list = []
         self.connections = self.open_now = self.max_open = 0
@@ -231,8 +233,10 @@ class FakeSeyond:
                 "/command/?get_udp_ports_ip": self.udp, "/command/?get_time_sync_type": self.sync_type()}.get(path)
         if body is None and path.startswith("/command/?set_"):
             body = ""
-        status = "200 OK" if body is not None else "404 Not Found"
         payload = (body or "").encode()
+        if path == "/command/?get_anglehv_table" and self.table is not None:
+            body, payload = "", self.table
+        status = "200 OK" if body is not None else "404 Not Found"
         connection.sendall(f"HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode() + payload)
 
     def sync_type(self):

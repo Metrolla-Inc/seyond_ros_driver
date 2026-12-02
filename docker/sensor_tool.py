@@ -8,6 +8,7 @@
     sensor-tool set-ptp  --ip A --transport L2|UDPv4 --domain N --delay-mechanism E2E|P2P --timescale UTC|TAI
                          [--profile 1588v2] [--clock-source ptp] [--dry-run] [--verify-timeout S] --driver-stopped
     sensor-tool set-time --ip A --source host|ntp|ptp [--ntp-server B] [--dry-run] [--verify-timeout S] --driver-stopped
+    sensor-tool get-hv-table --ip A --out FILE [--model M] [--timeout S]
 
 It prints exactly one JSON object, also for a usage error, and exits 0 (reported, set, unchanged),
 2 (changes: a dry run that would change the sensor), 1 (refused, failed, no-answer), 3 (unsupported)
@@ -25,8 +26,9 @@ Two channels. Paths are from this repository's root; SDK = src/seyond_lidar_ros/
 - **HTTP, TCP 8010**: `GET /command/?get_<name>`, the answer is the body (SDK
   src/sdk_client/lidar_client_communication.cpp:59-98, `send_get_command_`; port 8010:
   SDK apps/example/demo.cpp:54). Read here: `get_sn` (:166-168), `get_model` (:170-172),
-  `get_fw_version` (:162-164), `get_udp_ports_ip` (:218-243). This tool sends only `get_` names
-  over HTTP. The driver itself talks to this port, so HTTP is not counted as a control session.
+  `get_fw_version` (:162-164), `get_udp_ports_ip` (:218-243), and the binary angle table
+  `get_anglehv_table` (:100-124). This tool sends only `get_` names over HTTP. The driver itself
+  talks to this port, so HTTP is not counted as a control session.
 - **Text commands, TCP 8002** (SDK src/utils/net_manager.h:55, `kDefaultLidarPort`): one
   connection per command; the command and a newline are sent, the reply ends with an empty line
   (SDK src/utils/net_manager.cpp:695-786, `send_command_with_fd_v_`; :832-866 opens and closes a
@@ -93,6 +95,15 @@ What each command does:
   others off first, then sets the server, then turns the source on. No domain or timescale key
   exists.
 
+- **get-hv-table** (a Seyond command, not in interface version 1): one HTTP GET of
+  `/command/?get_anglehv_table` (what a live driver asks for once, before it converts compact sphere
+  data: SDK src/sdk_client/lidar_client.cpp:310-329). The reply is one InnoDataPacket of an angle
+  table type; it is checked as the driver image's RECORDING_METADATA check does (`check_hv_table`,
+  the same function as docker/seyond_env.py's) and written to `--out` atomically, mode 0644. A
+  recording of compact data (every Robin-W) replays only with this file of the sensor that made it.
+  HTTP only: it needs no `--driver-stopped`. Tried on a Robin-W (rwg-release-2835) by hand on 2 Dec
+  2026: 50,512 bytes, type 100, a valid checksum.
+
 **The host source loses the time at every restart**: the sensor's clock starts again from its own
 idea of the date (seen: 2021) and its clouds are stamped in seconds since the boot, near 1970, until
 something sets the clock. A Seyond with no PTP grandmaster should run NTP from the unit. The tool
@@ -112,11 +123,14 @@ is said (`unsupported`).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import ipaddress
 import json
+import os
 import re
 import socket
+import struct
 import sys
 import time
 
@@ -394,6 +408,7 @@ def run_tool(argv, vendor: str, sessions: Sessions, handlers: dict, extra=None, 
 
 PORTS = {"command": 8002, "http": 8010}  # net_manager.h:55 kDefaultLidarPort; apps/example/demo.cpp:54
 HTTP_READS = ("sn", "model", "fw_version", "udp_ports_ip", "time_sync_type")  # lidar_client_communication.cpp:162-172, :218-243; time_sync_type: tried on the sensors
+HTTP_TABLE = "anglehv_table"  # binary, lidar_client_communication.cpp:100-124 get_anglehv_table
 READ_COMMANDS = ("get_network", "get_i_config time", "get_status")
 # enum InnoTimeSyncConfig (inno_lidar_packet.h:88-95), the time_config= of get_status
 TIME_SOURCES = {0: "host", 1: "ptp", 2: "gps", 3: "file", 4: "ntp"}
@@ -444,27 +459,39 @@ def _exchange(run: "Run", ip: str, text: str, wait: float) -> str:
 
 class Reader:
     """Everything that reads a sensor. It can send three commands on TCP 8002, all reads, and HTTP
-    GETs of four `get_` names; anything else is refused here, before a connection is opened."""
+    GETs of five text `get_` names and the angle table; anything else is refused here, before a
+    connection is opened."""
 
     def __init__(self, run: "Run") -> None:
         self.run = run
 
-    def http(self, ip: str, name: str, wait: float = 0.0):
-        """The body of `GET /command/?get_<name>`, or None when nothing answers or the sensor says no."""
-        if name not in HTTP_READS:
+    def _get(self, ip: str, name: str, wait: float, limit: int):
+        if name not in HTTP_READS and name != HTTP_TABLE:
             raise RuntimeError(f"the reader does not ask for get_{name}")
         self.run.sessions.opening("http")
         connection = http.client.HTTPConnection(ip, PORTS["http"], timeout=max(wait or self.run.args.timeout, 0.2))
         try:
             connection.request("GET", f"/command/?get_{name}", headers={"Connection": "close"})
             answer = connection.getresponse()
-            body = answer.read(65536)
-            return body.decode("utf-8", "replace").strip() if answer.status == 200 else None
+            body = answer.read(limit)
+            return body if answer.status == 200 else None
         except (OSError, http.client.HTTPException):
             return None
         finally:
             connection.close()
             self.run.sessions.closed("http")
+
+    def http(self, ip: str, name: str, wait: float = 0.0):
+        """The body of `GET /command/?get_<name>`, or None when nothing answers or the sensor says no."""
+        if name not in HTTP_READS:
+            raise RuntimeError(f"the reader does not ask for get_{name}")
+        body = self._get(ip, name, wait, 65536)
+        return None if body is None else body.decode("utf-8", "replace").strip()
+
+    def table(self, ip: str, wait: float = 0.0):
+        """The bytes of `GET /command/?get_anglehv_table` (at most one byte more than a table may
+        be), or None when nothing answers or the sensor says no."""
+        return self._get(ip, HTTP_TABLE, wait, HV_TABLE_MAX + 1)
 
     def command(self, ip: str, text: str, wait: float = 0.0) -> str:
         if text not in READ_COMMANDS:
@@ -938,6 +965,146 @@ def run_set_time(argv: list, sessions: Sessions, stdout=None) -> int:
     return out["exit_code"]
 
 
+# ---- Seyond: the angle table (get-hv-table; not in interface version 1) -----------------------------
+# check_hv_table and its constants are the same text as in docker/seyond_env.py, which checks the file
+# again when a recording is replayed with it (RECORDING_METADATA); tests/unit/test_hv_table.py keeps
+# the two equal.
+
+HV_TABLE_HEADER = 70  # sizeof(InnoDataPacket)
+HV_TABLE_MAX = 2000000  # kInnoAngleHVTableMaxSize: the SDK's buffer for a table
+# Table packet type (CHECK_ANGLEHV_TABLE_DATA) -> (the sensor, the payload struct's size, the compact
+# type it serves). Payload: version 2 + id 8 + AngleHV (4 B) [facets 4][kPolygonTableSize 65][sets]
+# [receivers 8] + reserved 512 (Hummingbird: AngleHV [192][256]).
+HV_TABLE_TYPES = {100: ("Robin-W", 10 + 4 * 65 * 6 * 8 * 4 + 512, 13),
+                  101: ("Robin-ELITE", 10 + 4 * 65 * 12 * 8 * 4 + 512, 16),
+                  103: ("Hummingbird", 10 + 192 * 256 * 4 + 512, 22),
+                  104: ("Robin-E2X", 10 + 4 * 65 * 24 * 8 * 4 + 512, 19),
+                  105: ("Robin-E2", 10 + 4 * 65 * 48 * 8 * 4 + 512, 25)}
+_CRC32C_TABLE: list[int] = []
+# The table type each model letter of get_model sends (w Robin-W, l Robin-ELITE; others not known).
+TABLE_BY_LETTER = {"w": 100, "l": 101}
+
+
+def check_hv_table(data: bytes):
+    """(None, facts) when `data` is an angle table as the sensor sends it and the SDK reads it, else
+    (what is wrong, facts). The rules, by byte offset (little-endian): 0-1 magic 0x176A; 10-13 the
+    packet's size, equal to the file's; 38 the packet type, an angle table (100 Robin-W, 101
+    Robin-ELITE, 103 Hummingbird, 104 Robin-E2X, 105 Robin-E2); the size at least 70 + that
+    model's table and at most 2000000; 6-9 the CRC32C (Castagnoli, start and final xor 0xffffffff)
+    of bytes 0-5 and 10 to the end."""
+    facts = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    if len(data) < HV_TABLE_HEADER:
+        return f"is {len(data)} bytes, shorter than the {HV_TABLE_HEADER}-byte header of an angle table", facts
+    if data[0:2] != b"\x6a\x17":
+        return (f"is not an angle table: it starts {data[0:2].hex(' ')}, not the SDK's packet magic "
+                "6a 17 (0x176A)"), facts
+    size, kind = struct.unpack_from("<I", data, 10)[0], data[38]
+    facts.update(type=kind, version=f"{data[70]}.{data[71]}" if len(data) >= 72 else None)
+    if kind not in HV_TABLE_TYPES:
+        return (f"is a packet of type {kind}, not an angle table (types: "
+                + ", ".join(f"{t} {m}" for t, (m, _, _) in HV_TABLE_TYPES.items()) + ")"), facts
+    model, payload, _ = HV_TABLE_TYPES[kind]
+    facts["model"] = model
+    if size != len(data):
+        return f"says it is {size} bytes long and is {len(data)} bytes (cut short or padded)", facts
+    if not HV_TABLE_HEADER + payload <= size <= HV_TABLE_MAX:
+        return (f"is {size} bytes; a {model} angle table (type {kind}) is at least "
+                f"{HV_TABLE_HEADER + payload} and at most {HV_TABLE_MAX} bytes"), facts
+    if not _CRC32C_TABLE:
+        for i in range(256):
+            c = i
+            for _ in range(8):
+                c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+            _CRC32C_TABLE.append(c)
+    crc = 0xFFFFFFFF
+    for chunk in (data[0:6], memoryview(data)[10:size]):
+        for b in chunk:
+            crc = _CRC32C_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    if crc ^ 0xFFFFFFFF != struct.unpack_from("<I", data, 6)[0]:
+        return "fails its checksum (CRC32C of the packet): damaged, or not the bytes the sensor sent", facts
+    return None, facts
+
+
+def write_atomically(path: str, data: bytes) -> None:
+    """`path` holds `data` (mode 0644) or is as it was: a temporary file beside it, then a rename."""
+    folder = os.path.dirname(os.path.abspath(path))
+    temporary = os.path.join(folder, f".{os.path.basename(path)}.{os.getpid()}.tmp")
+    try:
+        handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(temporary, 0o644)  # whatever the umask
+        os.replace(temporary, path)
+    except BaseException:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+        raise
+
+
+def parse_get_hv_table(argv: list) -> argparse.Namespace:
+    parser = _Parser(prog="sensor-tool get-hv-table", add_help=False, allow_abbrev=False)
+    parser.add_argument("--ip", type=ipv4, required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--model", default="")
+    parser.add_argument("--dev-port", type=number(1, 65535), default=None)
+    parser.add_argument("--timeout", type=seconds, default=5.0)
+    parser.add_argument("--driver-stopped", action="store_true")  # accepted, not needed: HTTP only
+    args = parser.parse_args(argv)
+    folder = os.path.dirname(os.path.abspath(args.out))
+    if not args.out or args.out.endswith("/") or os.path.isdir(args.out):
+        raise Stop("refused", f"usage: --out {args.out!r} is a directory; give the file to write")
+    if not os.path.isdir(folder):
+        raise Stop("refused", f"--out {args.out!r}: the directory {folder} does not exist; nothing was asked")
+    args.command, args.writes = "get-hv-table", False
+    return args
+
+
+def get_hv_table(run: Run, out: dict) -> None:
+    args, ip = run.args, run.args.ip
+    reader = Reader(run)
+    identity = identify(reader, ip)
+    out.update(model=identity["model"], fw=identity["firmware"])
+    data = reader.table(ip)
+    if data is None:
+        raise NoAnswer(f"the Seyond at {ip} gave no angle table: http://{ip}:{PORTS['http']}/command/?get_{HTTP_TABLE} "
+                       "did not answer 200")
+    problem, facts = check_hv_table(data)
+    out.update(bytes=facts["bytes"], sha256=facts["sha256"], table={k: facts.get(k) for k in ("type", "model", "version")})
+    if problem:
+        raise Stop("failed", f"the sensor's reply {problem}; nothing was written")
+    wanted = TABLE_BY_LETTER.get(letter(identity))
+    if wanted is not None and wanted != facts["type"]:
+        run.warn(f"the sensor says model {identity['model']!r}, whose table is type {wanted}, and sent type {facts['type']}")
+    write_atomically(args.out, data)
+    out["ok"] = True
+    raise Stop("reported", f"the angle table of the Seyond at {ip} ({facts['model']}, {facts['bytes']} bytes) written to {args.out}")
+
+
+def run_get_hv_table(argv: list, sessions: Sessions, stdout=None) -> int:
+    """get-hv-table: not a command of interface version 1. One JSON object: ok, out, bytes, sha256,
+    model, fw, table (type, model, version), and outcome/exit_code/message as every command."""
+    out = {"sensor_tool": INTERFACE, "vendor": VENDOR, "command": "get-hv-table", "ip": None, "ok": False, "outcome": None,
+           "exit_code": None, "message": "", "out": None, "bytes": None, "sha256": None, "model": None, "fw": None,
+           "table": None, "sessions": None, "warnings": []}
+    try:
+        args = parse_get_hv_table(argv)
+        out["ip"], out["out"] = args.ip, args.out
+        get_hv_table(Run(args, out, sessions), out)
+        raise RuntimeError("the command ended without an outcome")
+    except Stop as stop:
+        out["outcome"], out["message"] = stop.outcome, stop.message
+    except NoAnswer as exc:
+        out["outcome"], out["message"] = "no-answer", str(exc)
+    except Exception as exc:  # noqa: BLE001 - the answer is always one JSON object
+        out["outcome"], out["message"] = "failed", f"{type(exc).__name__}: {exc}"
+    out["ok"] = out["outcome"] == "reported"
+    out["exit_code"], out["sessions"] = EXIT[out["outcome"]], sessions.report()
+    print(json.dumps(out), file=stdout or sys.stdout, flush=True)
+    return out["exit_code"]
+
+
 HANDLERS = {"probe": probe, "get-net": get_net, "set-net": set_net, "set-dest": set_dest, "set-ptp": set_ptp}
 
 
@@ -946,6 +1113,8 @@ def main(argv=None, stdout=None) -> int:
     sessions = Sessions(("command",), ("http",))
     if words[:1] == ["set-time"]:
         return run_set_time(words[1:], sessions, stdout)
+    if words[:1] == ["get-hv-table"]:
+        return run_get_hv_table(words[1:], sessions, stdout)
     return run_tool(words, VENDOR, sessions, HANDLERS, None, stdout)
 
 

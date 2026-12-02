@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+seyond-driver: refusing to start: RECORDING_METADATA='/var/lib/metrolla/recordings/robin-w.pcap' is not an angle table: it starts d4 c3, not the SDK's packet magic 6a 17 (0x176A); accepted: the file sensor-tool get-hv-table saves from the sensor that made the recording

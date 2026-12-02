@@ -91,6 +91,8 @@ struct LidarConfig {
   std::string hv_table_file = "";
   int32_t packet_rate = 10000;
   int32_t file_rewind = 0;
+  // Metrolla: stamp clouds with the host clock, keeping the recorded spacing (recording playback).
+  bool stamp_host_time = false;
 
   double max_range = 2000.0;  // unit: meter
   double min_range = 0.1;     // unit: meter
@@ -179,6 +181,9 @@ class DriverLidar {
   // for generic lidar
   bool anglehv_table_init_{false};
   std::vector<char> anglehv_table_;
+  // Metrolla: compact packets seen without the table, and when that was last logged.
+  uint64_t table_failures_{0};
+  std::chrono::steady_clock::time_point table_failure_logged_{};
 
   pcl::PointCloud<SeyondPoint>::Ptr pcl_pc_ptr;
   uint64_t reserve_size_{100000};

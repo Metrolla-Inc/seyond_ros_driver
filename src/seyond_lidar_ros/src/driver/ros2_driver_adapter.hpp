@@ -36,6 +36,7 @@ USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <std_msgs/msg/float64.hpp>
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <string>
@@ -155,11 +156,35 @@ class ROSAdapter {
     inno_scan_msg_->packets.emplace_back(msg);
   }
 
+  // Metrolla (recording playback, stamp_host_time): the cloud's stamp is the host clock, keeping the
+  // recorded spacing between clouds. The offset (host - recorded) is set at the first cloud and again
+  // whenever the recorded time goes backwards (the file looped) or jumps ahead by more than 1 s, so
+  // stamps never go back in time at a loop: a re-anchored stamp is max(host, last stamp + 1 ms) (a
+  // real recording's last cloud can be stamped ahead of the host clock: one -0.7 ms step was seen).
+  // Without the key the stamp is the recorded/sensor time, exactly as the vendor driver does.
+  // Points' own `timestamp` field keeps the recorded time.
+  int64_t frameStampNs(double timestamp_us) {
+    const int64_t recorded_ns = static_cast<int64_t>(timestamp_us * 1000);
+    if (!lidar_config_.stamp_host_time) {
+      return recorded_ns;
+    }
+    const int64_t host_ns = node_ptr_->get_clock()->now().nanoseconds();
+    if (!stamp_offset_set_ || recorded_ns < last_recorded_ns_ ||
+        recorded_ns - last_recorded_ns_ > 1000000000LL) {
+      const int64_t anchor_ns = stamp_offset_set_ ? std::max<int64_t>(host_ns, last_out_ns_ + 1000000) : host_ns;
+      stamp_offset_ns_ = anchor_ns - recorded_ns;
+      stamp_offset_set_ = true;
+    }
+    last_recorded_ns_ = recorded_ns;
+    last_out_ns_ = recorded_ns + stamp_offset_ns_;
+    return last_out_ns_;
+  }
+
   void publishFrame(const pcl::PointCloud<SeyondPoint>& frame, double timestamp) {
     sensor_msgs::msg::PointCloud2 ros_msg;
     pcl::toROSMsg(frame, ros_msg);
     ros_msg.header.frame_id = lidar_config_.frame_id;
-    int64_t ts_ns = timestamp * 1000;
+    int64_t ts_ns = frameStampNs(timestamp);
     ros_msg.header.stamp.sec = ts_ns / 1000000000;
     ros_msg.header.stamp.nanosec = ts_ns % 1000000000;
     ros_msg.width = frame.width;
@@ -185,6 +210,10 @@ class ROSAdapter {
 
  private:
   seyond::LidarConfig lidar_config_;
+  int64_t stamp_offset_ns_ = 0;
+  int64_t last_recorded_ns_ = 0;
+  int64_t last_out_ns_ = 0;
+  bool stamp_offset_set_ = false;
   std::shared_ptr<rclcpp::Node> node_ptr_;
   std::unique_ptr<seyond::DriverLidar> driver_ptr_;
 

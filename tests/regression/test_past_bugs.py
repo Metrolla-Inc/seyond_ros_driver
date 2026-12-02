@@ -7,6 +7,12 @@ legacy ones, tested by tests/test_*.py).
 2. DUAL_LIDAR was read as always true (v1.0.5-dual). The contract accepts only false values.
 3. The rendered configuration must be the file the node reads: seyond_node takes config_path from
    its ROS parameter, and the contract passes the file it wrote.
+4. Legacy mode must not change (the fleets): with the switch unset, RECORDING_* are ignored exactly
+   as the released image ignores them (passed through to the command, unused), whatever their
+   value; tests/legacy/cases/resort-retail-recording-vars.env holds the released entrypoint's record.
+5. The SDK's pcap reader (PcapInput) misreads what it cannot read in silence, and retries a file it
+   cannot open at once and for ever (a busy, deaf node): the contract checks the file first and
+   never starts the driver on a missing, unreadable, pcapng, big-endian or wrong-port recording.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ import seyond_env as s
 from harness import run
 
 REPO = Path(__file__).resolve().parents[2]
+RECORDINGS = Path(__file__).resolve().parent / "recordings"
 BASE = {"METROLLA_DRIVER_CONTRACT": "1", "LIDAR_MODEL": "robin-w", "SENSOR_IP": "172.168.1.10"}
 
 
@@ -38,6 +45,57 @@ def test_bug1_continue_live_and_udp_for_every_accepted_environment():
         assert lidar["udp_port"] >= 1024 and lidar["inno_pc_file"] == "" and lidar["pcap_file"] == ""
         count += 1
     assert count == 2 * 4 * 2 * 2 * 3
+
+
+def test_bug1_recordings_also_render_udp_and_continue_live(monkeypatch):
+    monkeypatch.setattr(s, "RECORDINGS_FS_ROOT", str(RECORDINGS) + "/")
+    for extra in ({}, {"RECORDING_LOOP": "0"}, {"SENSOR_IP": "172.168.1.10", "SENSOR_ID": "east"}):
+        env = dict(BASE, RECORDING_FILE=s.RECORDINGS_DIR + "robin-w.pcap", RECORDING_FORMAT="pcap")
+        env.pop("SENSOR_IP")
+        env.update(extra)
+        lidar = yaml.safe_load(s.render(s.parse(env)))["lidars"][0]["lidar"]
+        assert lidar["continue_live"] is True and lidar["udp_port"] == 8010
+        assert lidar["pcap_file"] == s.RECORDINGS_DIR + "robin-w.pcap" and lidar["inno_pc_file"] == ""
+
+
+@pytest.mark.parametrize("extra", [
+    {"RECORDING_FILE": "/var/lib/metrolla/recordings/robin-w.pcap", "RECORDING_FORMAT": "pcap"},
+    {"RECORDING_FILE": "/var/lib/metrolla/recordings/robin-w.pcapng", "RECORDING_FORMAT": "pcapng",
+     "RECORDING_LOOP": "yes", "RECORDING_METADATA": "x"},
+])
+@pytest.mark.parametrize("switch", [None, "0", ""])
+def test_bug4_legacy_mode_ignores_recording_variables(extra, switch):
+    env = {"ROS_LOCALHOST_ONLY": "1", **extra}
+    if switch is not None:
+        env["METROLLA_DRIVER_CONTRACT"] = switch
+    argv = ["ros2", "launch", "seyond", "start_with_config.py"]
+    record = run(REPO / "entrypoint.sh", env, argv)
+    assert record["exit"] == 0 and record["stdout"] == "" and record["stderr"] == ""
+    assert record["exec"]["argv"] == argv  # the vendor launch, never the contract
+    for key, value in extra.items():
+        assert record["exec"]["env"][key] == value
+    assert record["launch_config"].endswith("/share/seyond/config.yaml")
+
+
+@pytest.mark.parametrize("name,data", [
+    ("missing.pcap", None),
+    ("robin-w.pcapng", "robin-w.pcapng"),
+    ("big-endian.pcap", b"\xa1\xb2\xc3\xd4" + bytes(20)),
+    ("robin-w.pcap", "robin-w.pcap"),  # with DATA_PORT 8011: every packet would be dropped
+])
+def test_bug5_the_driver_never_starts_on_a_recording_it_cannot_read(monkeypatch, tmp_path, name, data):
+    root = tmp_path / "recordings"
+    root.mkdir()
+    if isinstance(data, str):
+        (root / name).write_bytes((RECORDINGS / data).read_bytes())
+    elif data is not None:
+        (root / name).write_bytes(data)
+    monkeypatch.setattr(s, "RECORDINGS_FS_ROOT", str(root) + "/")
+    monkeypatch.setattr(s.os, "execve", lambda *a: pytest.fail("the driver must not start"))
+    env = dict(BASE, RECORDING_FILE=s.RECORDINGS_DIR + name, RECORDING_FORMAT="pcap",
+               DATA_PORT="8011", SEYOND_RUN_DIR=str(tmp_path / "run"))
+    assert s.main(["run"], env) == 1
+    assert not (tmp_path / "run").exists()
 
 
 @pytest.mark.parametrize("value", ["1", "true", "True", "yes", "on"])

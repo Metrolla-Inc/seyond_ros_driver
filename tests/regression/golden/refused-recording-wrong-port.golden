@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+seyond-driver: refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/robin-w.pcap' has no UDP/IPv4 packet to DATA_PORT 8011 (6 packets read); the UDP destination ports it holds: 8010 (6 packets). Accepted: set DATA_PORT to the port the sensor sent its data to

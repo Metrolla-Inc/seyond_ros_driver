@@ -6,12 +6,18 @@
 #   2. Legacy mode: for each fleet environment of tests/legacy/cases, the entrypoint hands the
 #      command its environment unchanged and start_with_config.py picks the golden's YAML; with
 #      OLD_IMAGE (the released image, e.g. seyond_drivers:v1.0.8-packets) both are compared with it.
-#   3. Contract check and refusals: stdout/stderr byte-identical to tests/regression/golden.
+#   3. Contract check and refusals: stdout/stderr byte-identical to tests/regression/golden (with
+#      tests/regression/recordings mounted at /var/lib/metrolla/recordings for the recording cases).
 #   4. Contract run as the product does it (uid 97000, read-only root, tmpfs /tmp, cap-drop ALL,
 #      no-new-privileges, host network and IPC), no sensor: the node starts, keeps retrying
 #      (continue_live) and stops cleanly.
-#   5. Synthetic Robin-W: seyond_node (same restrictions) replays fake_seyond.py's packets from the
-#      contract's configuration with only the file source added; PointCloud2 checked.
+#   5. Recording playback through the contract: fake_seyond.py's packets as a classic pcap file
+#      (UDP/IPv4/Ethernet to port 8010) mounted at /var/lib/metrolla/recordings, the image run with
+#      RECORDING_FILE and no SENSOR_IP, same restrictions but --network none (nothing to contact);
+#      PointCloud2 checked on the live topic (host-time stamps across a loop; RECORDING_STAMPS=recorded
+#      gives the recorded times), no socket on the sensor's ports. A pcapng is refused. Then compact
+#      (sphere) data, as a real Robin-W sends, with its angle table (RECORDING_METADATA): clouds in the
+#      table's field of view and no "Compact Table failed" line; without the table it is refused.
 #   6. sensor-tool: in the image, run with the host's options; a usage error and set-dest
 #      (unsupported on a Seyond) each print one JSON object. Nothing is contacted.
 set -euo pipefail
@@ -30,7 +36,7 @@ ok() { echo "ok: $*"; }
 # expect MESSAGE COMMAND...: ok when the command succeeds, a failure otherwise.
 expect() { local msg=$1; shift; if "$@"; then ok "$msg"; else fail "$msg"; fi; }
 cleanup() {
-    docker rm -f "$NAME" "$NAME-replay" >/dev/null 2>&1 || true
+    docker rm -f "$NAME" "$NAME-replay" "$NAME-replay2" "$NAME-compact" >/dev/null 2>&1 || true
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -109,7 +115,8 @@ for case in "$REPO"/tests/regression/cases/*.env; do
     stem=$(basename "$case" .env)
     env_args "$case"
     set +e
-    docker run --rm "${ENV_ARGS[@]}" "$IMAGE" check > "$WORK/$stem.out" 2> "$WORK/$stem.err"
+    docker run --rm -v "$REPO/tests/regression/recordings:/var/lib/metrolla/recordings:ro" "${ENV_ARGS[@]}" \
+        "$IMAGE" check > "$WORK/$stem.out" 2> "$WORK/$stem.err"
     code=$?
     set -e
     {
@@ -171,30 +178,114 @@ expect "the contract's start line is logged" grep -q "seyond-driver: Seyond Robi
 expect "stopped by SIGTERM, not SIGKILL (exit $code)" test "$code" != 137
 
 # ---------------------------------------------------------------------------------------------
-echo "== 5. synthetic Robin-W replayed through seyond_node"
-python3 "$HERE/fake_seyond.py" "$WORK/fake.inno_pc" --frames 100
-chmod 0644 "$WORK/fake.inno_pc"
-REPLAY_ENV=(-e METROLLA_DRIVER_CONTRACT=1 -e LIDAR_MODEL=robin-w -e SENSOR_IP=172.168.1.10
-            -e SENSOR_ID=west -e FRAME_ID=seyond_west)
-# The contract's configuration with only the source switched to the file (looping).
-docker run --rm "${REPLAY_ENV[@]}" "$IMAGE" check | sed '$d' \
-    | sed -e 's|inno_pc_file: ""|inno_pc_file: "/data/fake.inno_pc"|' -e 's|file_rewind: 0|file_rewind: -1|' \
-    > "$WORK/replay.yaml"
-grep -q 'inno_pc_file: "/data/fake.inno_pc"' "$WORK/replay.yaml"
-chmod 0644 "$WORK/replay.yaml"
-docker run -d --name "$NAME-replay" "${RESTRICT[@]}" -v "$WORK:/data:ro" --entrypoint bash "$IMAGE" -c \
-    'source /opt/ros/jazzy/setup.bash && source /opt/metrolla/seyond/install/setup.bash && exec /opt/metrolla/seyond/install/seyond/lib/seyond/seyond_node --ros-args -r __ns:=/west -p config_path:=/data/replay.yaml' \
-    > /dev/null
+echo "== 5. recording playback (RECORDING_FILE): a synthetic Robin-W pcap, no network"
+mkdir -m 0755 "$WORK/rec"
+python3 "$HERE/fake_seyond.py" "$WORK/rec/robin-w.pcap" --format pcap --port 8010 --frames 100
+python3 "$HERE/fake_seyond.py" "$WORK/rec/robin-w.pcapng" --format pcapng --port 8010 --frames 2
+chmod 0644 "$WORK/rec/robin-w.pcap" "$WORK/rec/robin-w.pcapng"
+# The product's restrictions, but no network at all: the driver must not need a sensor.
+NONET=(--network none --ipc host --user 97000:97000 --read-only --tmpfs /tmp --cap-drop ALL
+       --security-opt no-new-privileges:true -e ROS_LOCALHOST_ONLY=1 -e ROS_HOME=/tmp/ros
+       -e ROS_LOG_DIR=/tmp/ros/log -v "$WORK/rec:/var/lib/metrolla/recordings:ro")
+REPLAY_ENV=(-e METROLLA_DRIVER_CONTRACT=1 -e LIDAR_MODEL=robin-w -e SENSOR_ID=west -e FRAME_ID=seyond_west
+            -e RECORDING_FILE=/var/lib/metrolla/recordings/robin-w.pcap -e RECORDING_FORMAT=pcap)
+docker run -d --name "$NAME-replay" "${NONET[@]}" "${REPLAY_ENV[@]}" "$IMAGE" > /dev/null
 set +e
-docker run --rm "${RESTRICT[@]}" -v "$HERE:/smoke:ro" --entrypoint bash "$IMAGE" -c \
-    'source /opt/ros/jazzy/setup.bash && python3 /smoke/check_cloud.py /west/iv_points seyond_west --clouds 3 --timeout 60' \
+# The observer joins the driver's network namespace (loopback only).
+docker run --rm --network "container:$NAME-replay" --ipc host --user 97000:97000 --read-only --tmpfs /tmp \
+    --cap-drop ALL --security-opt no-new-privileges:true -e ROS_LOCALHOST_ONLY=1 -e ROS_HOME=/tmp/ros \
+    -v "$HERE:/smoke:ro" --entrypoint bash "$IMAGE" -c \
+    'source /opt/ros/jazzy/setup.bash && python3 /smoke/check_cloud.py /west/iv_points seyond_west --clouds 150 --timeout 60 --stamps now' \
     > "$WORK/check.json"
 code=$?
 set -e
 cat "$WORK/check.json"
-expect "3 PointCloud2 on /west/iv_points decoded from synthetic packets (exit $code)" test "$code" = 0
-docker logs "$NAME-replay" 2>&1 | grep -E "get first frame|play rate|corrup|crc" | head -5 || true
+expect "150 PointCloud2 on /west/iv_points from the recording, --network none, host-time stamps that never go back across a loop (exit $code)" test "$code" = 0
+# RECORDING_STAMPS=recorded: the packets' own time, as the vendor driver stamps them.
+docker run -d --name "$NAME-replay2" "${NONET[@]}" "${REPLAY_ENV[@]}" -e RECORDING_STAMPS=recorded "$IMAGE" > /dev/null
+set +e
+docker run --rm --network "container:$NAME-replay2" --ipc host --user 97000:97000 --read-only --tmpfs /tmp \
+    --cap-drop ALL --security-opt no-new-privileges:true -e ROS_LOCALHOST_ONLY=1 -e ROS_HOME=/tmp/ros \
+    -v "$HERE:/smoke:ro" --entrypoint bash "$IMAGE" -c \
+    'source /opt/ros/jazzy/setup.bash && python3 /smoke/check_cloud.py /west/iv_points seyond_west --clouds 3 --timeout 60 --stamps recorded' \
+    > "$WORK/check-recorded.json"
+code=$?
+set -e
+cat "$WORK/check-recorded.json"
+expect "RECORDING_STAMPS=recorded: 3 clouds stamped with the synthetic frame times (exit $code)" test "$code" = 0
+docker rm -f "$NAME-replay2" > /dev/null
+comm=$(docker exec "$NAME-replay" cat /proc/1/comm)
+expect "PID 1 is the driver ($comm)" test "$comm" = seyond_node
+docker run --rm -v "$WORK/rec:/var/lib/metrolla/recordings:ro" "${REPLAY_ENV[@]}" "$IMAGE" check | sed '$d' \
+    > "$WORK/replay-expected.yaml"
+docker exec "$NAME-replay" cat /tmp/seyond/config.yaml > "$WORK/replay-actual.yaml"
+expect "/tmp/seyond/config.yaml in the container equals check's render" \
+    diff -u "$WORK/replay-expected.yaml" "$WORK/replay-actual.yaml"
+expect "the render plays the file in a loop" \
+    grep -qx '      pcap_file: "/var/lib/metrolla/recordings/robin-w.pcap"' "$WORK/replay-actual.yaml"
+# No socket on the sensor's ports (TCP 8010 HTTP and data, TCP 8002 commands, UDP 8010 data):
+# hex ports 1F4A and 1F42 in the namespace's socket tables.
+docker exec "$NAME-replay" cat /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 > "$WORK/sockets.txt"
+expect "no socket on port 8010 or 8002 in the driver's namespace" \
+    bash -c "! awk '{print \$2, \$3}' '$WORK/sockets.txt' | grep -Eq ':(1F4A|1F42)( |\$)'"
+docker logs "$NAME-replay" > "$WORK/replay.log" 2>&1
+grep -E "seyond-driver:|filename|rewind|get first frame|play rate|live lidar|cannot get" "$WORK/replay.log" | head -8 || true
+expect "the start line names the recording and no sensor" \
+    grep -q "seyond-driver: Seyond Robin-W recording /var/lib/metrolla/recordings/robin-w.pcap (pcap, loop), data port 8010, no sensor contacted" "$WORK/replay.log"
+expect "the driver never opened a live sensor" bash -c "! grep -Eq 'uses live lidar|cannot get remote|inno_lidar_start failed' '$WORK/replay.log'"
+docker stop -t 10 "$NAME-replay" > /dev/null
+code=$(docker inspect -f '{{.State.ExitCode}}' "$NAME-replay")
+expect "recording playback stopped by SIGTERM, not SIGKILL (exit $code)" test "$code" != 137
 docker rm -f "$NAME-replay" > /dev/null
+set +e
+docker run --rm "${NONET[@]}" -e METROLLA_DRIVER_CONTRACT=1 -e LIDAR_MODEL=robin-w \
+    -e RECORDING_FILE=/var/lib/metrolla/recordings/robin-w.pcapng -e RECORDING_FORMAT=pcap "$IMAGE" \
+    > /dev/null 2> "$WORK/pcapng.err"
+code=$?
+set -e
+cat "$WORK/pcapng.err"
+expect "a pcapng recording is refused, exit 1 ($code)" test "$code" = 1
+expect "the refusal is one line naming RECORDING_FILE and editcap" \
+    bash -c "test \$(wc -l < '$WORK/pcapng.err') = 1 && grep -q \"refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/robin-w.pcapng' is a pcapng file.*editcap -F pcap\" '$WORK/pcapng.err'"
+
+echo "== 5b. compact (sphere) recording with the sensor's angle table (RECORDING_METADATA), no network"
+python3 "$HERE/fake_seyond.py" "$WORK/rec/robin-w-compact.pcap" --format pcap --port 8010 --frames 100 \
+    --data compact --hv-table "$WORK/rec/robin-w.hvtable"
+chmod 0644 "$WORK/rec/robin-w-compact.pcap" "$WORK/rec/robin-w.hvtable"
+COMPACT_ENV=(-e METROLLA_DRIVER_CONTRACT=1 -e LIDAR_MODEL=robin-w -e SENSOR_ID=west -e FRAME_ID=seyond_west
+             -e RECORDING_FILE=/var/lib/metrolla/recordings/robin-w-compact.pcap -e RECORDING_FORMAT=pcap)
+TABLE_ENV=(-e RECORDING_METADATA=/var/lib/metrolla/recordings/robin-w.hvtable)
+docker run -d --name "$NAME-compact" "${NONET[@]}" "${COMPACT_ENV[@]}" "${TABLE_ENV[@]}" "$IMAGE" > /dev/null
+set +e
+# Compact points are converted with the table: 10 m (+- the SDK's own Robin-W position corrections,
+# int8 millimetres per axis) and inside the synthetic table's 55 x 12.5 degrees.
+docker run --rm --network "container:$NAME-compact" --ipc host --user 97000:97000 --read-only --tmpfs /tmp \
+    --cap-drop ALL --security-opt no-new-privileges:true -e ROS_LOCALHOST_ONLY=1 -e ROS_HOME=/tmp/ros \
+    -v "$HERE:/smoke:ro" --entrypoint bash "$IMAGE" -c \
+    'source /opt/ros/jazzy/setup.bash && python3 /smoke/check_cloud.py /west/iv_points seyond_west --clouds 30 --timeout 60 --stamps now --min-points 1500 --tolerance 0.1 --fov 56 14' \
+    > "$WORK/check-compact.json"
+code=$?
+set -e
+cat "$WORK/check-compact.json"
+expect "30 PointCloud2 from compact data converted with RECORDING_METADATA's table, --network none (exit $code)" test "$code" = 0
+docker exec "$NAME-compact" cat /tmp/seyond/config.yaml > "$WORK/compact-actual.yaml"
+expect "the render reads the table: hv_table_file" \
+    grep -qx '      hv_table_file: "/var/lib/metrolla/recordings/robin-w.hvtable"' "$WORK/compact-actual.yaml"
+docker logs "$NAME-compact" > "$WORK/compact.log" 2>&1
+grep -E "seyond-driver:|Compact Table|hv_table|get first frame" "$WORK/compact.log" | head -8 || true
+expect "no 'Get Generic Compact Table failed' line" bash -c "! grep -q 'Compact Table failed' '$WORK/compact.log'"
+docker stop -t 10 "$NAME-compact" > /dev/null
+code=$(docker inspect -f '{{.State.ExitCode}}' "$NAME-compact")
+expect "compact playback stopped by SIGTERM, not SIGKILL (exit $code)" test "$code" != 137
+docker rm -f "$NAME-compact" > /dev/null
+set +e
+docker run --rm "${NONET[@]}" "${COMPACT_ENV[@]}" "$IMAGE" > /dev/null 2> "$WORK/compact.err"
+code=$?
+set -e
+cat "$WORK/compact.err"
+expect "compact data without RECORDING_METADATA is refused, exit 1 ($code)" test "$code" = 1
+expect "the refusal is one line naming the angle table and sensor-tool get-hv-table" \
+    bash -c "test \$(wc -l < '$WORK/compact.err') = 1 && grep -q \"refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/robin-w-compact.pcap' is compact (sphere) data.*RECORDING_METADATA=<file saved with sensor-tool get-hv-table>\" '$WORK/compact.err'"
 
 # ---------------------------------------------------------------------------------------------
 echo "== 6. sensor-tool is in the image and answers as the host runs it"
@@ -222,6 +313,8 @@ expect "sensor-tool: set-dest is unsupported, exit 3, nothing contacted" \
 
 if [[ $FAILED != 0 ]]; then
     echo "== contract driver log"; cat "$WORK/driver.log"
+    if [[ -f "$WORK/replay.log" ]]; then echo "== recording playback log"; cat "$WORK/replay.log"; fi
+    if [[ -f "$WORK/compact.log" ]]; then echo "== compact playback log"; head -200 "$WORK/compact.log"; fi
     echo "SMOKE FAILED"
     exit 1
 fi
