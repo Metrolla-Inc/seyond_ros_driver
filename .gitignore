@@ -41,6 +41,8 @@ Thumbs.db
 *.wmv
 *.bag
 *.pcap
+# The regression goldens' synthetic recordings (fake_seyond.py output, a few KB) are tracked.
+!tests/regression/recordings/*.pcap
 
 # build result
 build/

@@ -123,3 +123,15 @@ def test_regression_recordings_are_the_writer_output():
     here = REPO / "tests" / "regression" / "recordings"
     assert (here / "robin-w.pcap").read_bytes() == f.pcap_file(pkts, 8010)
     assert (here / "robin-w.pcapng").read_bytes() == f.pcapng_file(pkts, 8010)
+
+
+def test_regression_recordings_are_tracked():
+    """Past bug (first push of recording playback): .gitignore's *.pcap kept robin-w.pcap out of
+    the commit, so CI had no fixture while every local run passed."""
+    import subprocess
+    if not (REPO / ".git").exists():
+        pytest.skip("not a git checkout")
+    tracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "tests/regression/recordings"],
+                             capture_output=True, text=True, check=True).stdout.split()
+    assert sorted(tracked) == ["tests/regression/recordings/robin-w.pcap",
+                               "tests/regression/recordings/robin-w.pcapng"]
