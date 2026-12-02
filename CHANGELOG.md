@@ -6,7 +6,7 @@
 - Contract mode: recording playback from a classic pcap file. `RECORDING_FILE` (a file under
   `/var/lib/metrolla/recordings/`), `RECORDING_FORMAT=pcap` (required with it; `pcapng` refused by
   name: convert with `editcap -F pcap`), `RECORDING_LOOP=1|0` (default 1, loop) render
-  `pcap_file` and `file_rewind`; `RECORDING_METADATA` is refused (Ouster only). `SENSOR_IP` is
+  `pcap_file` and `file_rewind` (`RECORDING_METADATA`: the angle table, below). `SENSOR_IP` is
   optional then and no sensor is contacted (the SDK opens no HTTP, TCP or UDP socket for a pcap
   source). The file is checked before the driver starts: pcapng, big-endian and modified pcap,
   link types other than Ethernet and Linux cooked, records over 65536 bytes, packets cut short,
@@ -21,6 +21,32 @@
 - `docker/smoke/fake_seyond.py --format pcap|pcapng --port P`; the smoke tier replays the synthetic
   Robin-W as a pcap through the contract with `--network none`, checks host-time stamps across a
   loop (150 clouds of a 100-frame file) and the recorded stamps with `RECORDING_STAMPS=recorded`.
+- Contract mode: `RECORDING_METADATA` = the sensor's angle table (it was refused): a file under
+  `/var/lib/metrolla/recordings/` with `RECORDING_FILE`'s path rules, rendered as `hv_table_file`,
+  refused without `RECORDING_FILE`. It is checked at start (magic 0x176A, packet size equal to the
+  file's, angle-table type 100/101/103/104/105, at least that model's table size, at most 2,000,000
+  bytes, CRC32C). The start-up scan types the data packets to `DATA_PORT`: a recording of compact
+  (sphere) data, which every real Robin-W sends, is refused without the table ("...needs the
+  sensor's angle table: RECORDING_METADATA=<file saved with sensor-tool get-hv-table>"), and a table
+  of another model than the data is refused; xyz and plain sphere recordings need none.
+  `check --json` reports `recording.data_type`, `packet_types` and `hv_table`.
+- sensor-tool `get-hv-table --ip A --out FILE [--model M]` (Seyond only, not interface version 1):
+  one HTTP GET of `/command/?get_anglehv_table` on TCP 8010, the reply checked as above and written
+  atomically (0644); one JSON object (`ok`, `bytes`, `sha256`, `model`, `fw`, `table`). No
+  `--driver-stopped` needed.
+- `fake_seyond.py --data compact --hv-table FILE`: Robin-W compact packets (type 13) and their angle
+  table; the smoke tier replays them with `RECORDING_METADATA` under `--network none`.
+
+### Fixed
+- Driver: compact data without an angle table in pcap or file playback logged "Get Generic Compact
+  Table failed" for every packet (~1,900 lines/s on a real Robin-W capture). A file source no longer
+  asks for the table (it cannot answer); the error is logged once, then at most once per 10 s with
+  a count. A table read from `hv_table_file` is also handed to the SDK in pcap mode, so its deliver
+  stage stops allocating 2 MB per compact packet to ask for one.
+- Driver (ROS 2 adapter, `stamp_host_time`): at a re-anchor (a loop) the stamp is now
+  max(host clock, last stamp + 1 ms): a real recording's loop gave one stamp 0.7 ms back.
+- The recording render's header said the clouds carry the recorded time also with
+  `RECORDING_STAMPS=now`; it now says which.
 
 ## [v1.0.4-metrolla.2] (2026-12-02)
 
