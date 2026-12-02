@@ -136,6 +136,7 @@ sensor-tool get-net  --ip A [--model M] --driver-stopped
 sensor-tool set-net  --ip A --new-ip B --netmask M --gateway G [--no-reboot] [--dry-run] --driver-stopped
 sensor-tool set-dest --ip A --dest-ip H --data-port P [--dry-run] --driver-stopped
 sensor-tool set-ptp  --ip A --transport L2|UDPv4 --domain N --delay-mechanism E2E|P2P --timescale UTC|TAI [--dry-run] --driver-stopped
+sensor-tool set-time --ip A --source host|ntp|ptp [--ntp-server B] [--dry-run] --driver-stopped   (Seyond only; not interface version 1)
 ```
 
 One JSON object per run, also for a usage error; exit 0 reported/set/unchanged, 2 a dry run that
@@ -144,7 +145,10 @@ would change, 1 refused/failed/no answer, 3 unsupported, 5 a change sent and not
 Two channels: text commands on TCP 8002 (one connection per command; **the control session**:
 every command that uses it needs `--driver-stopped`, and the tool never has two open at once)
 and HTTP reads on TCP 8010 (`/command/?get_sn`, `get_model`, `get_fw_version`,
-`get_udp_ports_ip`; the driver's own port, not a control session). The module's text names the
+`get_udp_ports_ip`, `get_time_sync_type`; the driver's own port, not a control session). **Never
+read a Seyond through its web pages**: on TCP 80 and 8088 some plain GETs act (`:8088/reboot?safe_code=1`,
+`/cgi-bin/factory_reset.cgi`, `network_reset.cgi`, `safemode_boot.cgi`, `normal_boot.cgi`,
+`create_backup.cgi`). The module's text names the
 file and line of every fact (the SDK submodule, the fleet's PTP service
 `core_system_containers/fs/usr/sbin/run_ptp4l.sh`, the vendor's binary).
 
@@ -152,9 +156,10 @@ file and line of every fact (the SDK submodule, the fleet's PTP service
 |---|---|---|
 | `probe` | HTTP only: serial number, model letter, firmware | the MAC address: no command for it is known |
 | `get-net` | `get_network`, `get_i_config time`, `get_status` (TCP 8002), `get_udp_ports_ip` (HTTP) | the form of the `get_network` reply is in no source: it is read leniently, and what is not understood is null with a warning |
-| `set-net` | `set_network`: twelve numbers (address, netmask, gateway), and the three addresses only if the sensor answers `Invalid command`; then both addresses are watched, and `reboot 1` is sent when the new address is stored and not taken | **`set_network` and `get_network` are known only from the vendor's closed tool** (`innovusion_lidar_util` in the SDK: its help text and the disassembly of `handle_set_network`). What the sensor replies, and whether it needs the restart, a real sensor must show |
+| `set-net` | `set_network`: twelve numbers (address, netmask, gateway), and the three addresses only if the sensor answers `Invalid command`; then both addresses are watched, and `reboot 1` is sent when the new address is stored and not taken | **`set_network` and `get_network` are known only from the vendor's closed tool** (`innovusion_lidar_util` in the SDK: its help text and the disassembly of `handle_set_network`). Tried by hand on a Robin-W and a Falcon K (2 Dec 2026): the twelve-number form is taken, the reply is `Set network: IP=.. netmask=.. gateway=..` and "Please power cycle the LIDAR", `get_network` (`IP=.. netmask=.. gateway=..`) says the new values at once, and the address is taken at `reboot 1` (49-77 s) |
 | `set-dest` | nothing: **always `unsupported`, exit 3, nothing sent, no connection** | a Seyond keeps no destination: the driver asks for the stream at each start (`set_udp_ports_ip`, ports only) and the sensor sends to the asker |
-| `set-ptp` | `set_i_config time ptp_automotive 0`, and `time_stamping` by the model letter (`h` 1, `w` and `l` 0, another letter: left alone); read back | **L2 and peer-to-peer PTP** (the whole step is `unsupported`: they exist only as gPTP); a domain other than 0; a timescale other than the model's (`w`, `l` TAI, `h` UTC); the clock source (no command chooses it: `time_source` says what the sensor reports) |
+| `set-ptp` | `set_i_config time ptp_automotive 0`, and `time_stamping` by the model letter (`h` 1, `w` and `l` 0, another letter: left alone); read back | **L2 and peer-to-peer PTP** (the whole step is `unsupported`: they exist only as gPTP); a domain other than 0; a timescale other than the model's (`w`, `l` TAI, `h` UTC). Where `[time]` has the source keys, it also sets `ptp_en 1` and the other sources 0 |
+| `set-time` | the clock source: the other sources' keys (`ptp_en`, `ntp_en`, `gps_pps_en`) to 0, then `ntp_server "B"` (quoted), then the source's key to 1; read back with `get_i_config time`; for NTP, waits up to 30 s for `get_time_sync_type` 11 (locked) and warns if not | GPS (`unsupported`: it needs a receiver); a sensor without the source keys (`unsupported`). Found on real sensors, in no vendor source: an unquoted text value is answered `Invalid command parameters.` and not taken; `get_status` `time_config` stays 0 on a Robin-W with NTP, so the keys decide |
 
 - A field is listed in `unsupported` only when a value other than the sensor's is asked for.
 - Reading (`Reader`) and writing (`Writer`) are separate code. The reader refuses any text that is
@@ -163,7 +168,12 @@ file and line of every fact (the SDK submodule, the fleet's PTP service
 - The part of the file between "the interface" and "Seyond: the two channels" is the same text in
   every driver repository's sensor-tool (HesaiLidar_ROS_2.0, lslidar_ros2_driver, ouster-ros); a
   test pins its hash. Change it in all of them or in none.
-- **Not run against a real sensor yet.** Tests: `tests/unit/test_sensor_tool.py`, against
+- **The host clock source loses the time at every restart**: the clouds are then stamped in
+  seconds since the boot (near 1970). A Seyond with no PTP grandmaster should run NTP from the
+  unit (`set-time --source ntp --ntp-server <the unit's address on the sensor network>`); `get-net`
+  and `set-time --source host` say so in `warnings`.
+- **The tool itself has not been run against a real sensor**; the commands it sends were tried by
+  hand on two (2 Dec 2026). Tests: `tests/unit/test_sensor_tool.py`, against
   `tests/unit/fake_seyond_sensor.py` on loopback.
 
 ## Gotchas (the bug classes this gate exists for)

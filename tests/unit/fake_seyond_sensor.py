@@ -42,12 +42,17 @@ class FakeSeyond:
                  firmware: str = "fake-fw-1.2.3\nbuild 42", netmask: str = "255.0.0.0", gateway: str | None = None,
                  automotive: int | None = 1, stamping: int | None = 1, time_config: int = 0, network_reply: str = "labelled",
                  numbers: bool = True, strings: bool = True, apply: str = "live", takes_time: bool = True, reboots: bool = True,
-                 udp: str = "8010,8010,8010,127.0.0.1", on_set_network=None) -> None:
+                 udp: str = "8010,8010,8010,127.0.0.1", on_set_network=None, sources: str | None = None,
+                 ntp_answers: bool = True) -> None:
         self.ip, self.serial, self.model, self.firmware = ip, serial, model, firmware
         self.command_port, self.http_port = ports or free_ports()
         self.live = {"ip": ip, "netmask": netmask, "gateway": gateway or "0.0.0.0"}
         self.stored = dict(self.live)
         self.time = {key: value for key, value in (("ptp_automotive", automotive), ("time_stamping", stamping)) if value is not None}
+        # sources: the [time] keys of the firmwares tried on 2 Dec 2026, starting at that source ("host", "ptp", "ntp")
+        self.sources, self.ntp_answers = sources is not None, ntp_answers
+        if self.sources:
+            self.time.update(gps_pps_en=0, ptp_en=int(sources == "ptp"), ntp_en=int(sources == "ntp"), ntp_server='"10.42.0.21"')
         self.time_config, self.network_reply, self.udp = time_config, network_reply, udp
         self.numbers, self.strings, self.apply, self.takes_time, self.reboots = numbers, strings, apply, takes_time, reboots
         self.on_set_network = on_set_network
@@ -160,14 +165,23 @@ class FakeSeyond:
         if text == "get_network":
             return self._network(), None
         if text == "get_i_config time":
-            return "[time]\n" + "\n".join(f"{key} = {value}" for key, value in {**self.time, "ntp_en": 0}.items()), None
+            # Without `sources`: a sensor whose [time] has only the two PTP-client keys.
+            return "[time]\n" + "\n".join(f"{key} = {value}" for key, value in self.time.items()), None
         if text == "get_status":
+            if self.sources:
+                self.time_config = 1 if self.time["ptp_en"] else 4 if self.time["ntp_en"] else 0
             return (f"time_config={self.time_config} up_time=1a2b err=0x0 stream_status=1 stream_count=0 "
                     "data_sent=0 count1=1 count2=0 count3=0"), None
         if words[:2] == ["set_i_config", "time"] and len(words) == 4 and words[2] in self.time:
+            if words[2] == "ntp_server":  # a text value: quoted, or refused as the real ones do
+                if not (len(words[3]) > 2 and words[3][0] == words[3][-1] == '"'):
+                    return "Invalid command parameters.", None
+                value = words[3]
+            else:
+                value = int(words[3])
             if self.takes_time:
-                self.time[words[2]] = int(words[3])
-            return "done", None
+                self.time[words[2]] = value
+            return "done.", None
         if words[:1] == ["set_network"] and len(words) == 13 and self.numbers:
             numbers = words[1:]
             return self._set_network(*(".".join(numbers[i:i + 4]) for i in (0, 4, 8)))
@@ -185,12 +199,16 @@ class FakeSeyond:
         if self.apply == "never":
             return "done", None
         self.stored = {"ip": ip, "netmask": netmask, "gateway": gateway}
+        if self.network_reply == "seyond":  # the reply of both firmwares tried on 2 Dec 2026
+            return (f"Set network:  IP={ip} netmask={netmask} gateway={gateway}\n"
+                    "Please power cycle the LIDAR to make changes effective."), (self._move if self.apply == "live" else None)
         return "done", (self._move if self.apply == "live" else None)
 
     def _network(self) -> str:
         net = self.stored
         return {
             "labelled": f"ip = {net['ip']}\nnetmask = {net['netmask']}\ngateway = {net['gateway']}",
+            "seyond": f"IP={net['ip']} netmask={net['netmask']} gateway={net['gateway']}",  # both firmwares, 2 Dec 2026
             "labelled-other": f"IP Address: {net['ip']}, Subnet Mask: {net['netmask']}, Default GW: {net['gateway']}",
             "plain": f"{net['ip']} {net['netmask']} {net['gateway']}",
             "plain-two": f"network: {net['ip']} {net['netmask']}",
@@ -210,12 +228,23 @@ class FakeSeyond:
         path = data.split(b"\r\n", 1)[0].decode().split()[1]
         self.requests.append(path)
         body = {"/command/?get_sn": self.serial, "/command/?get_model": self.model, "/command/?get_fw_version": self.firmware,
-                "/command/?get_udp_ports_ip": self.udp}.get(path)
+                "/command/?get_udp_ports_ip": self.udp, "/command/?get_time_sync_type": self.sync_type()}.get(path)
         if body is None and path.startswith("/command/?set_"):
             body = ""
         status = "200 OK" if body is not None else "404 Not Found"
         payload = (body or "").encode()
         connection.sendall(f"HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode() + payload)
+
+    def sync_type(self):
+        """get_time_sync_type: None (404) without the source keys; else ptp-init 6, ntp-locked 11 (or
+        ntp-init 10 when the server does not answer), host 2."""
+        if not self.sources:
+            return None
+        if self.time["ptp_en"]:
+            return "6"
+        if self.time["ntp_en"]:
+            return "11" if self.ntp_answers else "10"
+        return "2"
 
     # --- for the tests --------------------------------------------------------------------------------
 

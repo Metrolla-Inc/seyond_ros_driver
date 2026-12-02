@@ -7,6 +7,7 @@
     sensor-tool set-dest --ip A --dest-ip H --data-port P [--dry-run] [--verify-timeout S] --driver-stopped
     sensor-tool set-ptp  --ip A --transport L2|UDPv4 --domain N --delay-mechanism E2E|P2P --timescale UTC|TAI
                          [--profile 1588v2] [--clock-source ptp] [--dry-run] [--verify-timeout S] --driver-stopped
+    sensor-tool set-time --ip A --source host|ntp|ptp [--ntp-server B] [--dry-run] [--verify-timeout S] --driver-stopped
 
 It prints exactly one JSON object, also for a usage error, and exits 0 (reported, set, unchanged),
 2 (changes: a dry run that would change the sensor), 1 (refused, failed, no-answer), 3 (unsupported)
@@ -14,7 +15,8 @@ or 5 (unverified: a change was sent and the sensor did not answer with the new v
 Standard library only. The interface and the job around it (metrolla-hostd's `sensor.program`) are
 in metrolla-edge, docs/sensor-program.md.
 
-**No command here has been run against a real sensor.** Every fact below has its source; what a
+**This tool has not been run against a real sensor**; the commands it sends were tried by hand on a
+Robin-W and a Falcon K on 2 Dec 2026 (said below where it matters). Every fact has its source; what a
 source does not say is marked "not known" and is read back, never assumed.
 
 Two channels. Paths are from this repository's root; SDK = src/seyond_lidar_ros/src/seyond_sdk
@@ -50,9 +52,11 @@ What each command does:
   address itself), sends `set_network` followed by twelve numbers (address, netmask, gateway, a
   missing gateway as 0 0 0 0; format string at 0x1f4f8), and, only when the reply contains
   `Invalid command`, sends `set_network <ip> <netmask> <gateway or 0>` (format at 0x1fded). This
-  tool does the same two forms in the same order. **Not known**: what the sensor replies, whether
-  the address is taken at once or at the next restart, and the form of the `get_network` reply
-  (the vendor's tool only prints it). So the tool reads `get_network` leniently (labelled
+  tool does the same two forms in the same order. Tried by hand on a Robin-W and a Falcon K (2 Dec
+  2026): the twelve-number form is taken, the reply is `Set network:  IP=.. netmask=.. gateway=..`
+  and `Please power cycle the LIDAR to make changes effective.`, `get_network` answers
+  `IP=.. netmask=.. gateway=..` with the new values at once, and the address is taken at `reboot 1`
+  (49-77 s). Other firmwares may differ, so the tool still reads `get_network` leniently (labelled
   addresses, or two or three addresses in the order of `set_network`), refuses to write when it
   cannot understand the reply and the address is not to change, and after a write watches both
   addresses: the new values at the new address are `set`; the new values stored while the sensor
@@ -73,9 +77,30 @@ What each command does:
   **L2 and peer-to-peer PTP** (the whole step is `unsupported`, nothing sent: the sensor's 1588
   client is UDP/IPv4, end-to-end, domain 0, run_ptp4l.sh:13 and :161); a **domain** other than 0;
   a **timescale** other than the one the model computes with (`w`, `l`: TAI, `h`: UTC,
-  run_ptp4l.sh:171-173 and :180-183; it is the grandmaster's, no sensor setting). No command that
-  chooses the clock source is in any source: what `get_status` says is reported as `time_source`,
-  and `clock_source` is `ptp` only when the sensor says so, else null.
+  run_ptp4l.sh:171-173 and :180-183; it is the grandmaster's, no sensor setting). On a sensor whose
+  `[time]` has the source keys (below), set-ptp also makes PTP the clock source.
+- **set-time** (a Seyond command, not in interface version 1; proposed for version 2): the clock
+  source, by the `[time]` keys `ptp_en`, `ntp_en`, `gps_pps_en` (one of them 1; all 0 is the host
+  source) and, for NTP, `ntp_server`. **Found on real sensors, not in any vendor source** (Robin-W
+  rwg-release-2835 and Falcon K falconk2c-215, tested 2 Dec 2026): `set_i_config
+  time <key> <value>` answers `done.`; a text value must be in double quotes (`ntp_server
+  "172.168.1.100"`; unquoted, the sensor answers `Invalid command parameters.` and keeps the old
+  value); a change is taken at once and kept across a restart; NTP locks within 15 s
+  (`get_time_sync_type` 11). The source is read from those keys: `get_status` `time_config=` follows
+  them on the Falcon K but stays 0 on a Robin-W with NTP, and `get_time_sync_type` (HTTP, enum
+  InnoTimeSyncType, inno_lidar_packet.h:97-114) is a state that lingers until a restart, so both
+  are reported (`time_source`, `sync`) and neither is used to decide. Setting the keys turns the
+  others off first, then sets the server, then turns the source on. No domain or timescale key
+  exists.
+
+**The host source loses the time at every restart**: the sensor's clock starts again from its own
+idea of the date (seen: 2021) and its clouds are stamped in seconds since the boot, near 1970, until
+something sets the clock. A Seyond with no PTP grandmaster should run NTP from the unit. The tool
+says so in `warnings` whenever the source is, or is to be, the host.
+
+**Never fetch the sensor's web pages to read it**: on TCP 80 and 8088 some plain GETs act
+(`:8088/reboot?safe_code=1`, `/cgi-bin/factory_reset.cgi`, `network_reset.cgi`, `safemode_boot.cgi`,
+`normal_boot.cgi`, `create_backup.cgi`). This tool uses only TCP 8002 and TCP 8010.
 
 The rules of the interface, each with a test in tests/unit/test_sensor_tool.py: reading (`Reader`)
 is separate from writing (`Writer`), and the reader refuses any text that is not one of its three
@@ -368,10 +393,17 @@ def run_tool(argv, vendor: str, sessions: Sessions, handlers: dict, extra=None, 
 # ---- Seyond: the two channels ------------------------------------------------------------------------
 
 PORTS = {"command": 8002, "http": 8010}  # net_manager.h:55 kDefaultLidarPort; apps/example/demo.cpp:54
-HTTP_READS = ("sn", "model", "fw_version", "udp_ports_ip")  # lidar_client_communication.cpp:162-172, :218-243
+HTTP_READS = ("sn", "model", "fw_version", "udp_ports_ip", "time_sync_type")  # lidar_client_communication.cpp:162-172, :218-243; time_sync_type: tried on the sensors
 READ_COMMANDS = ("get_network", "get_i_config time", "get_status")
 # enum InnoTimeSyncConfig (inno_lidar_packet.h:88-95), the time_config= of get_status
 TIME_SOURCES = {0: "host", 1: "ptp", 2: "gps", 3: "file", 4: "ntp"}
+# the [time] keys that choose the clock source, each 0 or 1; all 0 is the host (tried on the sensors)
+SOURCE_KEYS = {"ptp": "ptp_en", "ntp": "ntp_en", "gps": "gps_pps_en"}
+# enum InnoTimeSyncType (inno_lidar_packet.h:97-114), the answer of get_time_sync_type
+SYNC_STATES = ("none", "recorded", "host", "gps-init", "gps-locked", "gps-unlocked", "ptp-init", "ptp-locked", "ptp-unlocked",
+               "file-init", "ntp-init", "ntp-locked", "ntp-unlocked", "gps-lost", "ptp-lost", "ntp-lost")
+HOST_CLOCK = ("the host source loses the sensor's time at every restart: its clouds are then stamped in seconds since the boot "
+              "(near 1970) until something sets its clock; with no PTP grandmaster, run NTP from the unit (set-time --source ntp)")
 # run_ptp4l.sh:207 WANT_BY_MODEL: the [time] time_stamping each model's PTP client needs
 TIME_STAMPING = {"h": 1, "w": 0, "l": 0}
 # run_ptp4l.sh:171-173, :180-183: what each model takes the time on the wire to be
@@ -453,11 +485,19 @@ class Writer:
         self.run.out["_wrote"] = True
         return _exchange(self.run, ip, text, max(self.run.args.timeout, 2.0))  # the SDK gives a set 2 s (lidar_communication.cpp:89)
 
-    def set_time(self, ip: str, key: str, value: int) -> None:
-        """`set_i_config time <key> <value>` (lidar_communication.cpp:88-99; run_ptp4l.sh:235, :250)."""
-        if key not in ("ptp_automotive", "time_stamping") or value not in (0, 1):
+    def set_time(self, ip: str, key: str, value) -> None:
+        """`set_i_config time <key> <value>` (lidar_communication.cpp:88-99; run_ptp4l.sh:235, :250). A text
+        value goes in double quotes: unquoted, the sensor answers `Invalid command parameters.` and keeps
+        the old value (tried on the sensors)."""
+        if key in ("ptp_automotive", "time_stamping", *SOURCE_KEYS.values()) and value in (0, 1):
+            text = str(value)
+        elif key == "ntp_server" and isinstance(value, str) and _address(value) == value:
+            text = f'"{value}"'
+        else:
             raise RuntimeError(f"[time] {key} {value} is not a setting this tool writes")
-        self.command(ip, f"set_i_config time {key} {value}")
+        reply = self.command(ip, f"set_i_config time {key} {text}")
+        if "invalid" in reply.lower():
+            raise Stop("failed", f"the sensor refused set_i_config time {key} {text}: {reply[:80]!r}")
 
     def set_network(self, ip: str, new_ip: str, mask: str, gateway: str) -> bool:
         """What handle_set_network of the vendor's tool sends: twelve numbers first, and the three
@@ -563,7 +603,7 @@ def read_net(run: Run, reader: Reader, ip: str, state: dict, wait: float = 0.0) 
 def read_ptp(run: Run, reader: Reader, ip: str, state: dict, wait: float = 0.0) -> None:
     config = parse_config(reader.command(ip, "get_i_config time", wait))
     ptp = state["ptp"]
-    for key in ("ptp_automotive", "time_stamping"):
+    for key in ("ptp_automotive", "time_stamping", *SOURCE_KEYS.values()):
         ptp[key] = config.get(key)
     if config.get("ptp_automotive") == 0:  # the 1588 client: UDP/IPv4, end-to-end (run_ptp4l.sh:13, :161)
         ptp.update(profile="1588v2", transport="UDPv4", delay_mechanism="E2E")
@@ -571,9 +611,29 @@ def read_ptp(run: Run, reader: Reader, ip: str, state: dict, wait: float = 0.0) 
         ptp.update(profile="gPTP", transport="L2", delay_mechanism="P2P")
     found = re.search(r"time_config=(-?\d+)", reader.command(ip, "get_status", wait))  # lidar_communication.cpp:21
     ptp["time_source"] = TIME_SOURCES.get(int(found.group(1)), f"unknown({found.group(1)})") if found else None
-    # No command chooses the clock source, so it is given only when the sensor says PTP: the host
-    # compares this key with "ptp". What the sensor says is always in time_source.
-    ptp["clock_source"] = "ptp" if ptp["time_source"] == "ptp" else None
+    time_state = state["time"]
+    time_state.update({key: config.get(key) for key in (*SOURCE_KEYS.values(), "ntp_server")})
+    if isinstance(time_state["ntp_server"], str):
+        time_state["ntp_server"] = time_state["ntp_server"].strip('"') or None
+    time_state["source"] = source_of(config)
+    sync = reader.http(ip, "time_sync_type", wait)
+    time_state["sync"] = SYNC_STATES[int(sync)] if sync and sync.isdigit() and int(sync) < len(SYNC_STATES) else None
+    if time_state["source"] is not None:
+        ptp["clock_source"] = time_state["source"]  # the [time] keys say it
+    else:
+        # A sensor without the source keys: given only when the sensor says PTP: the host compares
+        # this key with "ptp". What the sensor says is always in time_source.
+        ptp["clock_source"] = "ptp" if ptp["time_source"] == "ptp" else None
+
+
+def source_of(config: dict):
+    """The clock source the [time] keys choose: ptp, ntp, gps, host (all 0), or None when the
+    sensor has none of the keys, or more than one is on."""
+    present = {source: config[key] for source, key in SOURCE_KEYS.items() if key in config}
+    if not present:
+        return None
+    on = [source for source, value in present.items() if value == 1]
+    return on[0] if len(on) == 1 else "host" if not on else None
 
 
 def read_dest(reader: Reader, ip: str, state: dict) -> None:
@@ -591,6 +651,8 @@ def read_dest(reader: Reader, ip: str, state: dict) -> None:
 def state_of(run: Run, reader: Reader, ip: str, parts: tuple, wait: float = 0.0) -> dict:
     state = blank_state()
     state["channel"] = "tcp8002+http"
+    # A Seyond's own part of the state (hostd ignores keys it does not know): the clock source.
+    state["time"] = {"source": None, "ntp_server": None, **{key: None for key in SOURCE_KEYS.values()}, "sync": None}
     if "net" in parts:
         read_net(run, reader, ip, state, wait)
     if "ptp" in parts:
@@ -618,7 +680,9 @@ def get_net(run: Run) -> None:
     run.need_stopped(f"reading a Seyond's settings uses its command port (TCP {PORTS['command']}), a control session, which")
     reader, ip = Reader(run), run.args.ip
     run.out["identity"] = identify(reader, ip)
-    run.out["after"] = public(state_of(run, reader, ip, ("net", "ptp", "dest")))
+    run.out["after"] = after = public(state_of(run, reader, ip, ("net", "ptp", "dest")))
+    if after["time"]["source"] == "host":
+        run.warn(HOST_CLOCK)
     raise Stop("reported", f"the settings of the Seyond at {ip}")
 
 
@@ -756,9 +820,15 @@ def set_ptp(run: Run) -> None:
     if model in TIMESCALE and args.timescale != TIMESCALE[model]:
         run.cannot("ptp.timescale", f"model {model!r} takes the time on the wire to be {TIMESCALE[model]}; the timescale is the grandmaster's, "
                                     f"not a sensor setting, and {args.timescale} was asked for")
-    if have["clock_source"] != "ptp":
-        run.warn(f"the sensor says its time source is {have['time_source'] or 'not known'}; no command that chooses it is known, "
-                 "and the two [time] settings are what its PTP client needs to follow a 1588 grandmaster")
+    if state["time"]["source"] is not None or any(have.get(key) is not None for key in SOURCE_KEYS.values()):
+        # The clock source: the other sources off first, then PTP on (the order set_time writes in).
+        for source, key in SOURCE_KEYS.items():
+            if source != "ptp" and have.get(key) is not None:
+                wanted[key] = 0
+        wanted[SOURCE_KEYS["ptp"]] = 1
+    elif have["clock_source"] != "ptp":
+        run.warn(f"the sensor says its time source is {have['time_source'] or 'not known'}; its [time] settings have no key that "
+                 "chooses it, and the two [time] settings are what its PTP client needs to follow a 1588 grandmaster")
     changed = settle(run, "ptp", wanted, state)
     writer = Writer(run)
     for name in changed:
@@ -774,11 +844,109 @@ def set_ptp(run: Run) -> None:
     finish(run, "ptp", wanted, after, good, ip if after is not None else None)
 
 
+def set_time(run: Run) -> None:
+    """The clock source: host, NTP from --ntp-server, or PTP (its other settings are set-ptp's)."""
+    args, ip, out = run.args, run.args.ip, run.out
+    run.need_stopped(f"reading a Seyond's [time] settings uses its command port (TCP {PORTS['command']}), a control session, which")
+    reader = Reader(run)
+    out["identity"] = identify(reader, ip)
+    state = state_of(run, reader, ip, ("ptp",))
+    have = state["time"]
+    if all(have.get(key) is None for key in SOURCE_KEYS.values()):
+        out["before"] = public(state)
+        whole(run, "time", [("time.source", "the sensor's [time] settings have none of ptp_en, ntp_en, gps_pps_en")])
+    wanted = {key: 0 for source, key in SOURCE_KEYS.items() if source != args.source and have.get(key) is not None}
+    if args.source == "ntp":
+        wanted["ntp_server"] = args.ntp_server
+    if args.source != "host":
+        wanted[SOURCE_KEYS[args.source]] = 1
+    wanted["source"] = args.source
+    if args.source == "host":
+        run.warn(HOST_CLOCK)
+    if args.source == "ptp":
+        run.warn("the PTP client's own settings (ptp_automotive, time_stamping) are set-ptp's; set-time only makes PTP the source")
+    out["before"], out["wanted"] = public(state), {"time": wanted}
+    out["changed"] = differing("time", wanted, have)
+    if not out["changed"]:
+        out["after"], out["verified"], out["answers_at"] = public(state), True, ip
+        raise Stop("unchanged", "time is already as asked; nothing was sent")
+    if args.dry_run:
+        raise Stop("changes", f"would change {', '.join(out['changed'])}")
+    writer = Writer(run)
+    for name in out["changed"]:  # wanted's order: the others off, the server, the source on
+        key = name.split(".", 1)[1]
+        if key != "source":
+            writer.set_time(ip, key, wanted[key])
+
+    def read():
+        try:
+            return state_of(run, reader, ip, ("ptp",), POLL_TIMEOUT)
+        except NoAnswer:
+            return None
+    after, good = await_state(time.monotonic() + args.verify_timeout, read, lambda s: not differing("time", wanted, s["time"]))
+    if good and args.source == "ntp" and after["time"]["sync"] != "ntp-locked":
+        locked, _ = await_state(time.monotonic() + min(args.verify_timeout, 30.0), read, lambda s: s["time"]["sync"] == "ntp-locked")
+        after = locked or after
+        if after["time"]["sync"] != "ntp-locked":
+            run.warn(f"NTP is the source and the sensor is not locked to {args.ntp_server} yet (get_time_sync_type: "
+                     f"{after['time']['sync'] or 'not said'}); check that the server answers on UDP 123")
+    finish(run, "time", wanted, after, good, ip if after is not None else None)
+
+
+def parse_set_time(argv: list) -> argparse.Namespace:
+    """set-time's arguments: the common ones of interface version 1, and the source."""
+    parser = _Parser(prog="sensor-tool set-time", add_help=False, allow_abbrev=False)
+    parser.add_argument("--ip", type=ipv4, required=True)
+    parser.add_argument("--model", default="")
+    parser.add_argument("--dev-port", type=number(1, 65535), default=None)
+    parser.add_argument("--timeout", type=seconds, default=5.0)
+    parser.add_argument("--driver-stopped", action="store_true")
+    parser.add_argument("--source", choices=tuple(("host", *SOURCE_KEYS)), required=True)
+    parser.add_argument("--ntp-server", type=ipv4, default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--verify-timeout", type=seconds, default=60.0)
+    args = parser.parse_args(argv)
+    if args.source == "gps":
+        raise Stop("unsupported", "a GPS source needs a GPS receiver cabled to the sensor; set-time does not choose it; nothing was sent")
+    if (args.source == "ntp") != (args.ntp_server is not None):
+        raise Stop("refused", "usage: --ntp-server is needed with --source ntp, and only with it")
+    args.command, args.writes = "set-time", not args.dry_run
+    return args
+
+
+def run_set_time(argv: list, sessions: Sessions, stdout=None) -> int:
+    """run_tool for set-time, which is not a command of interface version 1: the same answer, the same rules."""
+    out = blank(VENDOR)
+    out["command"] = "set-time"
+    try:
+        args = parse_set_time(argv)
+        out["ip"] = args.ip
+        if args.writes and not args.driver_stopped:
+            raise Stop("refused", "set-time writes to the sensor and needs --driver-stopped; nothing was sent")
+        set_time(Run(args, out, sessions))
+        raise RuntimeError("the command ended without an outcome")
+    except Stop as stop:
+        out["outcome"], out["message"] = stop.outcome, stop.message
+    except NoAnswer as exc:
+        out["outcome"], out["message"] = "unverified" if out.get("_wrote") else "no-answer", str(exc)
+    except Exception as exc:  # noqa: BLE001 - the answer is always one JSON object
+        out["outcome"] = "unverified" if out.get("_wrote") else "failed"
+        out["message"] = f"{type(exc).__name__}: {exc}"
+    out.pop("_wrote", None)
+    out["exit_code"], out["sessions"] = EXIT[out["outcome"]], sessions.report()
+    print(json.dumps(out), file=stdout or sys.stdout, flush=True)
+    return out["exit_code"]
+
+
 HANDLERS = {"probe": probe, "get-net": get_net, "set-net": set_net, "set-dest": set_dest, "set-ptp": set_ptp}
 
 
 def main(argv=None, stdout=None) -> int:
-    return run_tool(argv, VENDOR, Sessions(("command",), ("http",)), HANDLERS, None, stdout)
+    words = list(sys.argv[1:] if argv is None else argv)
+    sessions = Sessions(("command",), ("http",))
+    if words[:1] == ["set-time"]:
+        return run_set_time(words[1:], sessions, stdout)
+    return run_tool(words, VENDOR, sessions, HANDLERS, None, stdout)
 
 
 if __name__ == "__main__":
