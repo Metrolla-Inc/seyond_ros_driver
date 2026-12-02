@@ -10,6 +10,10 @@ SIGTERM.
 Standard library only: it runs in the image before the driver and in the unit and regression tests
 outside the image, where there is no ROS.
 
+With RECORDING_FILE set (recording playback), the driver replays a classic pcap file under
+/var/lib/metrolla/recordings/ instead of a sensor and never contacts one; the file is checked here,
+before the driver starts, against what the SDK's pcap reader can read (see inspect_recording).
+
 Subcommands:
   run            validate, write the configuration, exec the driver (the default)
   check [--json] validate and print what ``run`` would write and exec; nothing is started
@@ -26,7 +30,10 @@ import ipaddress
 import json
 import os
 import re
+import stat
+import struct
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Mapping
 
@@ -58,6 +65,22 @@ FALSE_WORDS = ("0", "false", "no", "off")
 # no host-time option, so "host" is refused rather than silently ignored.
 TIME_MODES = ("sensor", "gps", "ptp", "ntp")
 DEFAULT_TIME_MODE = "sensor"
+
+# Recording playback (RECORDING_FILE). The product mounts recordings read-only at this directory.
+RECORDINGS_DIR = "/var/lib/metrolla/recordings/"
+# Where RECORDINGS_DIR is on this machine's file system: the same path in the image; the tests point
+# it at a fixture directory so that the rendered path stays the product's.
+RECORDINGS_FS_ROOT = RECORDINGS_DIR
+RECORDING_FORMATS = ("pcap",)
+# driver_lidar.cc pcap_playback_process: the path must fit InputParam.pcap_param.filename[256].
+MAX_RECORDING_PATH = 255
+# How much of the file the start-up check reads looking for packets to DATA_PORT.
+SCAN_BYTES = 64 * 1024 * 1024
+# stage_client_read_pcap.h: char pcap_pkt_data_[UDP_PACKET_MAX_SIZE], filled with fread(caplen).
+SDK_MAX_CAPLEN = 65536
+PCAP_HEADER = struct.Struct("<IHHiIII")  # PcapHeader (24 B), read in host order (little-endian)
+PCAP_RECORD = struct.Struct("<QII")  # PcapPktHeader (16 B): ts (unused by the SDK), caplen, len
+LINKTYPES = {1: "EN10MB", 113: "LINUX_SLL"}  # the only two read_next_packet_ handles
 
 CONTRACT_SWITCH = "METROLLA_DRIVER_CONTRACT"
 CONTRACT_VERSIONS = ("1",)
@@ -104,16 +127,19 @@ def model_list() -> str:
 
 REQUIRED = ("LIDAR_MODEL", "SENSOR_IP")
 OPTIONAL = ("SENSOR_ID", "DATA_PORT", "DEVICE_PORT", "HOST_IP", "FRAME_ID", "POINTCLOUD_TOPIC",
-            "TIME_MODE", "PUBLISH_SCAN", "SEYOND_RUN_DIR")
+            "TIME_MODE", "PUBLISH_SCAN", "SEYOND_RUN_DIR", "RECORDING_FILE", "RECORDING_FORMAT",
+            "RECORDING_LOOP")
 COMPAT = ("DUAL_LIDAR",)  # this image's legacy dual flag: only false in contract mode
-KNOWN = REQUIRED + OPTIONAL + COMPAT
+# Names of the shared recording contract that this image refuses (always, any value).
+NOT_HERE = ("RECORDING_METADATA",)
+KNOWN = REQUIRED + OPTIONAL + COMPAT + NOT_HERE
 ALIASES = {"LIDAR_IP": "SENSOR_IP", "LIDAR_IPS": "SENSOR_IP", "DEVICE_IP": "SENSOR_IP",
            "LIDAR_TYPE": "LIDAR_MODEL", "SENSOR_MODEL": "LIDAR_MODEL", "FRAME_TOPIC": "POINTCLOUD_TOPIC",
            "TIME_SERVICE": "TIME_MODE", "HOST_ADDRESS": "HOST_IP", "UDP_PORT": "DATA_PORT",
            "LIDAR_PORT": "DEVICE_PORT", "SENSOR_PORT": "DATA_PORT", "LIDAR_NAME": "SENSOR_ID",
            "POINT_CLOUD_TOPIC": "POINTCLOUD_TOPIC"}
 STRICT_PREFIXES = ("SEYOND_", "LIDAR_", "SENSOR_", "DATA_", "DEVICE_", "HOST_", "TIME_", "FRAME_",
-                   "POINTCLOUD_", "POINT_", "PUBLISH_", "UDP_", "DUAL_", "CONTINUE_")
+                   "POINTCLOUD_", "POINT_", "PUBLISH_", "UDP_", "DUAL_", "CONTINUE_", "RECORDING_")
 
 ACCEPTED = {
     "LIDAR_MODEL": f"a Seyond model: {model_list()}",
@@ -127,6 +153,9 @@ ACCEPTED = {
     "TIME_MODE": f"sensor, gps, ptp or ntp (default {DEFAULT_TIME_MODE})",
     "PUBLISH_SCAN": "0, false, no or off (the Seyond driver publishes no LaserScan)",
     "SEYOND_RUN_DIR": f"an absolute directory path (default {DEFAULT_RUN_DIR})",
+    "RECORDING_FILE": f"the absolute path of a classic pcap file under {RECORDINGS_DIR}",
+    "RECORDING_FORMAT": "pcap (with RECORDING_FILE)",
+    "RECORDING_LOOP": "1 (loop, the default) or 0 (play once), with RECORDING_FILE",
 }
 
 _PORT_RE = re.compile(r"[1-9][0-9]{0,4}")
@@ -137,12 +166,21 @@ _SENSOR_ID_RE = re.compile(r"[a-z][a-z0-9_]{0,30}")  # metrolla-edge deployment 
 _FRAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _TOPIC_RE = re.compile(r"/?[A-Za-z][A-Za-z0-9_]*(?:/[A-Za-z][A-Za-z0-9_]*)*")
 _RUN_DIR_RE = re.compile(r"/[A-Za-z0-9_./-]*")
+_RECORDING_RE = re.compile(re.escape(RECORDINGS_DIR) + r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
+
+
+@dataclass
+class Recording:
+    file: str
+    format: str
+    loop: bool
+    facts: dict = field(default_factory=dict)  # what the start-up check found in the file
 
 
 @dataclass
 class Settings:
     model: str
-    sensor_ip: str
+    sensor_ip: str | None  # None only with a recording
     sensor_id: str | None
     data_port: int
     device_port: int
@@ -152,6 +190,7 @@ class Settings:
     time_mode: str
     run_dir: str
     sources: dict[str, str] = field(default_factory=dict)
+    recording: Recording | None = None
 
     @property
     def namespace(self) -> str:
@@ -254,7 +293,8 @@ def parse(env: Mapping[str, str]) -> Settings:
 
     # SENSOR_IP
     sensor = None
-    if "SENSOR_IP" not in env:
+    recording_mode = "RECORDING_FILE" in env  # SENSOR_IP is optional then: nothing is contacted
+    if "SENSOR_IP" not in env and not recording_mode:
         problems.append("SENSOR_IP is not set; accepted: the sensor's own IPv4 address, for example "
                         "172.168.1.10 (the driver connects to it)")
     elif "SENSOR_IP" in present:
@@ -274,12 +314,11 @@ def parse(env: Mapping[str, str]) -> Settings:
 
     # DATA_PORT / DEVICE_PORT. The vendor default uses 8010 for both: the UDP port on this host and
     # the sensor's TCP command port are different sockets, so equal values are fine.
-    data_port = DEFAULT_DATA_PORT
+    data_port: int | None = DEFAULT_DATA_PORT
     value = get("DATA_PORT")
     if value:
-        port = _port("DATA_PORT", value, problems, f"the UDP port the sensor sends to, default "
-                     f"{DEFAULT_DATA_PORT}")
-        data_port = port if port is not None else data_port
+        data_port = _port("DATA_PORT", value, problems, f"the UDP port the sensor sends to, default "
+                          f"{DEFAULT_DATA_PORT}")
     device_port = DEFAULT_DEVICE_PORT
     value = get("DEVICE_PORT")
     if value:
@@ -380,6 +419,64 @@ def parse(env: Mapping[str, str]) -> Settings:
                             "accepted: unset or false. Run one container per Seyond sensor (each "
                             "with its own DATA_PORT)")
 
+    # RECORDING_FILE, RECORDING_FORMAT, RECORDING_LOOP: recording playback instead of a sensor.
+    recording = None
+    rec_file = get("RECORDING_FILE")
+    rec_format = get("RECORDING_FORMAT")
+    rec_loop = get("RECORDING_LOOP")
+    path_ok = False
+    if rec_file:
+        if not _RECORDING_RE.fullmatch(rec_file) or \
+                any(part in (".", "..") for part in rec_file.split("/")):
+            problems.append(f"RECORDING_FILE={shown(rec_file)} is not a recording path; accepted: an "
+                            f"absolute path under {RECORDINGS_DIR} of letters, digits, '_', '.', '-' "
+                            "and '/', without '.' or '..' components, for example "
+                            f"{RECORDINGS_DIR}dock_west.pcap")
+        elif len(rec_file) > MAX_RECORDING_PATH:
+            problems.append(f"RECORDING_FILE={shown(rec_file)} is {len(rec_file)} characters long; "
+                            f"accepted: a path of at most {MAX_RECORDING_PATH} characters (the "
+                            "driver's limit)")
+        else:
+            path_ok = True
+    fmt = None
+    if rec_format and not recording_mode:
+        problems.append(f"RECORDING_FORMAT={shown(rec_format)} is set without RECORDING_FILE; "
+                        "accepted: unset, or together with RECORDING_FILE")
+    elif rec_format:
+        word = rec_format.lower()
+        if word == "pcapng":
+            problems.append(f"RECORDING_FORMAT={shown(rec_format)} is not supported: the driver reads "
+                            "classic pcap only; accepted: pcap. Convert on the host: editcap -F pcap "
+                            "IN.pcapng OUT.pcap")
+        elif word not in RECORDING_FORMATS:
+            problems.append(f"RECORDING_FORMAT={shown(rec_format)} is not a recording format this "
+                            "image reads; accepted: pcap (classic pcap; convert pcapng on the host "
+                            "with editcap -F pcap)")
+        else:
+            fmt = word
+    elif rec_file:
+        problems.append("RECORDING_FORMAT is not set; accepted with RECORDING_FILE: pcap")
+    loop = True
+    if rec_loop and not recording_mode:
+        problems.append(f"RECORDING_LOOP={shown(rec_loop)} is set without RECORDING_FILE; accepted: "
+                        "unset, or together with RECORDING_FILE")
+    elif rec_loop:
+        if rec_loop not in ("0", "1"):
+            problems.append(f"RECORDING_LOOP={shown(rec_loop)} is not 1 or 0; accepted: 1 (play the "
+                            "file in a loop, the default) or 0 (play it once)")
+        else:
+            loop = rec_loop == "1"
+    if "RECORDING_METADATA" in env:
+        problems.append(f"RECORDING_METADATA={shown(env['RECORDING_METADATA'])} is not used by this "
+                        "image (Ouster recordings only: a Seyond recording carries what the driver "
+                        "needs in its own packets); accepted: unset")
+    if path_ok and fmt:
+        recording = Recording(file=rec_file, format=fmt, loop=loop)
+        if data_port is not None:
+            found, facts = inspect_recording(rec_file, data_port)
+            problems += found
+            recording.facts = facts
+
     # Unknown variables under this image's prefixes.
     for name in sorted(env):
         if name in KNOWN or not name.startswith(STRICT_PREFIXES):
@@ -388,14 +485,162 @@ def parse(env: Mapping[str, str]) -> Settings:
                                                                                     cutoff=0.6)
         hint = f" (did you mean {close[0]}?)" if close else ""
         problems.append(f"{name} is not a variable this image knows{hint}; accepted: "
-                        f"{', '.join(KNOWN)}")
+                        f"{', '.join(n for n in KNOWN if n not in NOT_HERE)}")
 
     if problems:
         raise Refused(problems)
-    assert model is not None and sensor is not None
-    return Settings(model=model, sensor_ip=str(sensor), sensor_id=sensor_id, data_port=data_port,
-                    device_port=device_port, host_ip=host_ip, frame_id=frame_id, topic=topic,
-                    time_mode=time_mode, run_dir=run_dir, sources=sources)
+    assert model is not None and data_port is not None and (sensor is not None or recording)
+    return Settings(model=model, sensor_ip=str(sensor) if sensor else None, sensor_id=sensor_id,
+                    data_port=data_port, device_port=device_port, host_ip=host_ip,
+                    frame_id=frame_id, topic=topic, time_mode=time_mode, run_dir=run_dir,
+                    sources=sources, recording=recording)
+
+
+# --------------------------------------------------------------------------------------------
+# The recording, checked before the driver starts. The SDK's reader (seyond_sdk/src/sdk_client/
+# stage_client_read_pcap.cpp, PcapInput) fread()s a 24-byte classic pcap header in host byte order
+# (little-endian on amd64 and arm64) without looking at the magic, then 16-byte records into a
+# 65536-byte buffer, and keeps IPv4/UDP datagrams whose destination port is udp_port (driver_lidar.cc
+# sets data, status and message port all to udp_port). Whatever it cannot read it skips or misreads
+# silently, and a file it cannot open makes it retry at once, forever. So everything it would
+# misread is refused here, by name.
+# --------------------------------------------------------------------------------------------
+
+MAGICS = {
+    b"\xd4\xc3\xb2\xa1": ("ok", "microsecond"),
+    # The SDK never reads the records' timestamps (it paces by the packets' own ts_start_us), so
+    # nanosecond resolution reads the same.
+    b"\x4d\x3c\xb2\xa1": ("ok", "nanosecond"),
+    b"\xa1\xb2\xc3\xd4": ("big-endian", "microsecond"),
+    b"\xa1\xb2\x3c\x4d": ("big-endian", "nanosecond"),
+    b"\x0a\x0d\x0d\x0a": ("pcapng", ""),
+    # Kuznetzov's modified pcap: 24-byte records, which the SDK would read as 16-byte ones.
+    b"\x34\xcd\xb2\xa1": ("modified", ""),
+    b"\xa1\xb2\xcd\x34": ("modified", ""),
+}
+
+
+def _fs_path(path: str) -> str:
+    return RECORDINGS_FS_ROOT.rstrip("/") + "/" + path[len(RECORDINGS_DIR):]
+
+
+def _ip_offset(linktype: int, frame: bytes) -> int | None:
+    """Where read_next_packet_ finds the IPv4 header, or None where it skips the frame."""
+    if linktype == 1:
+        if len(frame) < 14:
+            return None
+        ether_type = struct.unpack_from("!H", frame, 12)[0]
+        if ether_type == 0x8100:  # one VLAN tag; the SDK reads the inner type 2 bytes further on
+            if len(frame) < 18 or struct.unpack_from("!H", frame, 16)[0] != 0x0800:
+                return None
+            return 18
+        return 14 if ether_type == 0x0800 else None
+    if len(frame) < 16:  # DLT_LINUX_SLL: only ARPHRD_ETHER carrying IPv4
+        return None
+    hatype, protocol = struct.unpack_from("!H", frame, 2)[0], struct.unpack_from("!H", frame, 14)[0]
+    return 16 if hatype == 1 and protocol == 0x0800 else None
+
+
+def inspect_recording(path: str, data_port: int, limit: int = SCAN_BYTES) -> tuple[list[str], dict]:
+    """Problems with the recording at path (one line each, naming RECORDING_FILE), and what the
+    check found. Reads the header and records up to `limit` bytes into the file."""
+    name = f"RECORDING_FILE={shown(path)}"
+    fs_path = _fs_path(path)
+    root = os.path.realpath(RECORDINGS_FS_ROOT)
+    real = os.path.realpath(fs_path)
+    if not os.path.lexists(fs_path):
+        return [f"{name} does not exist; accepted: a pcap file mounted at {RECORDINGS_DIR} (for "
+                "example a read-only bind mount of the host's recordings directory)"], {}
+    if not real.startswith(root.rstrip("/") + "/"):
+        return [f"{name} is a link out of {RECORDINGS_DIR}; accepted: a file inside it"], {}
+    try:
+        info = os.stat(real)
+    except OSError as exc:
+        return [f"{name} cannot be read ({exc.strerror}) as uid {os.getuid()}; accepted: a regular "
+                "file readable by the driver's user"], {}
+    if not stat.S_ISREG(info.st_mode):
+        return [f"{name} is not a regular file; accepted: a pcap file"], {}
+    try:
+        handle = open(real, "rb")
+    except OSError as exc:
+        return [f"{name} cannot be read ({exc.strerror}) as uid {os.getuid()}; accepted: a regular "
+                "file readable by the driver's user (for example mode 0644)"], {}
+    with handle:
+        header = handle.read(PCAP_HEADER.size)
+        kind, resolution = MAGICS.get(header[:4], ("unknown", ""))
+        if kind == "pcapng":
+            return [f"{name} is a pcapng file; the driver reads classic pcap only. Convert on the "
+                    "host: editcap -F pcap IN.pcapng OUT.pcap"], {}
+        if len(header) < PCAP_HEADER.size and kind != "unknown":
+            return [f"{name} is shorter than a pcap header ({len(header)} of {PCAP_HEADER.size} "
+                    "bytes); accepted: a whole classic pcap file"], {}
+        if kind == "unknown":
+            return [f"{name} is not a pcap file (it starts {header[:4].hex(' ') or 'empty'}); "
+                    "accepted: a classic pcap file (magic d4 c3 b2 a1 or 4d 3c b2 a1)"], {}
+        if kind == "big-endian":
+            return [f"{name} is a big-endian pcap file; the driver reads the header and record "
+                    "lengths in little-endian order and would misread it. Rewrite it on the host: "
+                    "editcap -F pcap IN OUT (writes this machine's byte order)"], {}
+        if kind == "modified":
+            return [f"{name} is a modified (Kuznetzov) pcap file, whose records the driver would "
+                    "misread; accepted: classic pcap. Rewrite it on the host: editcap -F pcap IN OUT"], {}
+        linktype = PCAP_HEADER.unpack(header)[6]
+        if linktype not in LINKTYPES:
+            return [f"{name} has link type {linktype}; the driver reads only Ethernet (1) and Linux "
+                    "cooked capture (113) recordings; record on the sensor's Ethernet interface "
+                    "(tcpdump -i <interface>, not -i any on newer tcpdump, which writes type 276)"], {}
+        ports: Counter[int] = Counter()
+        packets = scanned = udp = to_data = truncated = 0
+        oversize = None
+        while scanned < limit:
+            record = handle.read(PCAP_RECORD.size)
+            if len(record) < PCAP_RECORD.size:
+                break
+            _, caplen, _ = PCAP_RECORD.unpack(record)
+            if caplen > SDK_MAX_CAPLEN:
+                oversize = (packets + 1, caplen)
+                break
+            frame = handle.read(caplen)
+            scanned += PCAP_RECORD.size + caplen
+            if len(frame) < caplen:
+                break  # the SDK stops at a cut-off last record too
+            packets += 1
+            ip = _ip_offset(linktype, frame)
+            if ip is None or len(frame) < ip + 20:
+                continue
+            if frame[ip] >> 4 != 4 or frame[ip + 9] != 17:
+                continue
+            udp += 1
+            ihl = (frame[ip] & 0x0F) * 4
+            frag_off = struct.unpack_from("!H", frame, ip + 6)[0]
+            if frag_off & 0x1FFF or len(frame) < ip + ihl + 4:
+                continue  # a later fragment: the SDK checks no port on it
+            port = struct.unpack_from("!H", frame, ip + ihl + 2)[0]
+            ports[port] += 1
+            if port == data_port:
+                to_data += 1
+                if len(frame) < ip + struct.unpack_from("!H", frame, ip + 2)[0]:
+                    truncated += 1
+    whole = scanned + PCAP_HEADER.size >= info.st_size
+    where = "" if whole else f" in its first {scanned // (1024 * 1024)} MiB"
+    facts = {"linktype": f"{linktype} ({LINKTYPES[linktype]})", "timestamps": resolution,
+             "scanned_packets": packets, "scanned_whole_file": whole,
+             "udp_packets_to_data_port": to_data}
+    if oversize:
+        return [f"{name}: record {oversize[0]} is {oversize[1]} bytes long; the driver's reader holds "
+                f"at most {SDK_MAX_CAPLEN} bytes per record (a capture with a larger snap length "
+                "than any UDP datagram, or a damaged file)"], facts
+    if to_data == 0:
+        common = ", ".join(f"{p} ({n} packets)" for p, n in ports.most_common(5))
+        held = f"the UDP destination ports it holds: {common}" if ports else \
+            "it holds no UDP/IPv4 packets at all"
+        return [f"{name} has no UDP/IPv4 packet to DATA_PORT {data_port}{where} ({packets} packets "
+                f"read); {held}. Accepted: set DATA_PORT to the port the sensor sent its data to"], facts
+    if truncated:
+        return [f"{name}: {truncated} of {to_data} packets to DATA_PORT {data_port}{where} were "
+                "captured cut short (snap length below the packet size); the driver would read past "
+                "them. Record with tcpdump -s 0"], facts
+    return [], facts
 
 
 # --------------------------------------------------------------------------------------------
@@ -431,11 +676,21 @@ def lidar_parameters(s: Settings) -> list[tuple[str, object]]:
         "frame_id": s.frame_id,
         "frame_topic": s.topic,
         "lidar_name": s.sensor_id or "seyond",
-        "lidar_ip": s.sensor_ip,
+        # In recording mode lidar_ip is only copied into the pcap reader's parameters and never
+        # used (PcapInput does not filter by source and opens no connection); "" when unset.
+        "lidar_ip": s.sensor_ip or "",
         "port": s.device_port,
-        "udp_port": s.data_port,  # >= 0 selects UDP data (driver_lidar.cc); never TCP data
+        # >= 0 selects UDP data (driver_lidar.cc); never TCP data. With a recording it is the
+        # destination port the pcap reader keeps (pcap playback refuses udp_port < 0).
+        "udp_port": s.data_port,
     }
-    return [(k, from_env[k] if v is ENV_SET else v) for k, v in LIDAR_PARAMS]
+    if s.recording:
+        # pcap_file selects PcapInput (driver_lidar.cc setup_lidar): no LidarClientCommunication,
+        # so no HTTP or TCP to a sensor and no UDP socket. packet_rate 10000 = 1.0x, paced by the
+        # packets' own timestamps; file_rewind -1 = loop for ever, 0 = play once.
+        from_env["pcap_file"] = s.recording.file
+        from_env["file_rewind"] = -1 if s.recording.loop else 0
+    return [(k, from_env[k] if v is ENV_SET or k in from_env else v) for k, v in LIDAR_PARAMS]
 
 
 def yaml_scalar(value: object) -> str:
@@ -460,6 +715,10 @@ def render(s: Settings) -> str:
     ]
     if s.host_ip:
         lines.append(f"# HOST_IP {s.host_ip}: checked against SENSOR_IP; the driver does not use it")
+    if s.recording:
+        lines.append(f"# RECORDING_FILE {s.recording.file} ({s.recording.format}, "
+                     f"{'in a loop' if s.recording.loop else 'once'}): played instead of a sensor; "
+                     "no sensor is contacted, the clouds carry the recorded time.")
     lines.append("common:")
     for name, value in COMMON_PARAMS:
         lines.append(f"  {name}: {yaml_scalar(value)}")
@@ -487,6 +746,9 @@ def describe(s: Settings) -> dict:
         "lidar": dict(lidar_parameters(s)),
         "time_mode": s.time_mode,
         "host_ip": s.host_ip,
+        "recording": None if not s.recording else {
+            "file": s.recording.file, "format": s.recording.format, "loop": s.recording.loop,
+            **s.recording.facts},
         "argv": node_argv(s),
         "sources": dict(sorted(s.sources.items())),
     }
@@ -535,9 +797,14 @@ def cmd_run(env: Mapping[str, str]) -> int:
                        f"{os.getuid()}; accepted: a writable /tmp, for example docker run "
                        "--tmpfs /tmp or compose 'tmpfs: [/tmp]' with a read-only root filesystem "
                        "(or point SEYOND_RUN_DIR and ROS_LOG_DIR at a writable volume)"])
-    print(f"{PROG}: Seyond {s.model} at {s.sensor_ip}, data port {s.data_port}, command port "
-          f"{s.device_port}, node {s.node_fqn}, topic {s.topic}, configuration {s.config_path}",
-          file=sys.stderr, flush=True)
+    if s.recording:
+        source = (f"recording {s.recording.file} ({s.recording.format}, "
+                  f"{'loop' if s.recording.loop else 'once'}), data port {s.data_port}, no sensor "
+                  "contacted")
+    else:
+        source = f"at {s.sensor_ip}, data port {s.data_port}, command port {s.device_port}"
+    print(f"{PROG}: Seyond {s.model} {source}, node {s.node_fqn}, topic {s.topic}, configuration "
+          f"{s.config_path}", file=sys.stderr, flush=True)
     argv = node_argv(s)
     try:
         os.execve(argv[0], argv, child_env)

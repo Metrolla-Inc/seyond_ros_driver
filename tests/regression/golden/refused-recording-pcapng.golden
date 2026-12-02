@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+seyond-driver: refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/robin-w.pcapng' is a pcapng file; the driver reads classic pcap only. Convert on the host: editcap -F pcap IN.pcapng OUT.pcap

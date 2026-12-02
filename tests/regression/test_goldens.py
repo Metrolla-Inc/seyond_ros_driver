@@ -2,6 +2,9 @@
 messages, for the environments in cases/*.env. Names starting refused- must exit 1, others 0.
 
 REGEN=1 rewrites the goldens; read the diff: a changed golden is a changed contract.
+
+Recording cases read the files of recordings/ as if they were at /var/lib/metrolla/recordings/ (the
+smoke tier mounts that directory there and compares the image's output with the same goldens).
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import seyond_env
 
 HERE = Path(__file__).resolve().parent
 CASES = sorted((HERE / "cases").glob("*.env"))
+RECORDINGS = HERE / "recordings"
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -30,10 +34,12 @@ def read_env(path: Path) -> dict[str, str]:
 def test_there_are_cases():
     assert len([c for c in CASES if c.stem.startswith("refused-")]) >= 8
     assert len([c for c in CASES if not c.stem.startswith("refused-")]) >= 3
+    assert len([c for c in CASES if "recording" in c.stem]) >= 7
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c.stem for c in CASES])
-def test_golden(case, capsys):
+def test_golden(case, capsys, monkeypatch):
+    monkeypatch.setattr(seyond_env, "RECORDINGS_FS_ROOT", str(RECORDINGS) + "/")
     code = seyond_env.main(["check"], read_env(case))
     out = capsys.readouterr()
     text = f"exit {code}\n--- stdout\n{out.out}--- stderr\n{out.err}"

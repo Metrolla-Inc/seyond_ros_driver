@@ -96,3 +96,30 @@ def test_frames_and_sub_sequences():
     assert idx == [(fr, 0, s) for fr in range(3) for s in range(4)]
     stamps = sorted({struct.unpack_from("<d", p, 16)[0] for p in pkts})
     assert [b - a for a, b in zip(stamps, stamps[1:])] == [f.FRAME_US, f.FRAME_US]
+
+
+def test_pcap_frames_carry_one_packet_per_udp_datagram_to_the_port():
+    pkts = list(f.frames(2, 2, 3))
+    data = f.pcap_file(pkts, 8011)
+    assert struct.unpack_from("<IHHiIII", data, 0) == (0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+    offset, found = 24, []
+    while offset < len(data):
+        _, _, caplen, length = struct.unpack_from("<IIII", data, offset)
+        frame = data[offset + 16: offset + 16 + caplen]
+        assert caplen == length == len(frame)
+        assert struct.unpack_from("!H", frame, 12)[0] == 0x0800
+        ip = frame[14:]
+        assert ip[0] == 0x45 and ip[9] == 17 and struct.unpack_from("!H", ip, 6)[0] == 0x4000
+        assert struct.unpack_from("!H", ip, 2)[0] == len(ip) and f.ip_checksum(ip[:20]) == 0
+        assert struct.unpack_from("!H", ip, 22)[0] == 8011
+        found.append(ip[28:])
+        offset += 16 + caplen
+    assert found == pkts
+
+
+def test_regression_recordings_are_the_writer_output():
+    """tests/regression/recordings/ (mounted by the smoke tier's goldens) is fake_seyond output."""
+    pkts = list(f.frames(3, 2, 4))
+    here = REPO / "tests" / "regression" / "recordings"
+    assert (here / "robin-w.pcap").read_bytes() == f.pcap_file(pkts, 8010)
+    assert (here / "robin-w.pcapng").read_bytes() == f.pcapng_file(pkts, 8010)

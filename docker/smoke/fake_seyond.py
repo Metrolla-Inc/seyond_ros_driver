@@ -17,7 +17,14 @@ SDK's InnoPacketReader::calculate_packet_crc32: CRC32C (the SSE4.2 crc32 instruc
 0xffffffff, final xor) over the 6 version bytes and everything from the size field on. A file is
 packets back to back (FileInput::read_packet_). Every point is RANGE_M from the sensor.
 
-Usage: fake_seyond.py OUTPUT [--frames 60] [--packets-per-frame 10] [--points-per-packet 200]
+With --format pcap the same packets are written as a classic pcap file (little-endian, microsecond
+timestamps, link type Ethernet), one packet per UDP/IPv4 datagram from the sensor (172.168.1.10,
+UDP 8010) to the host (172.168.1.100, UDP --port), DF set, as a sensor streams them: what the SDK's
+PcapInput (stage_client_read_pcap.cpp) reads, the UDP payload being exactly one InnoDataPacket.
+--format pcapng writes the same frames as pcapng, which the driver image refuses.
+
+Usage: fake_seyond.py OUTPUT [--format inno_pc|pcap|pcapng] [--port 8010] [--frames 60]
+                      [--packets-per-frame 10] [--points-per-packet 200]
 """
 
 from __future__ import annotations
@@ -104,19 +111,77 @@ def frames(count: int, packets_per_frame: int, points_per_packet: int):
             yield data_packet(f, p, pts, ts, p == packets_per_frame - 1)
 
 
+SENSOR_ADDR = bytes([172, 168, 1, 10])
+HOST_ADDR = bytes([172, 168, 1, 100])
+SENSOR_MAC = bytes.fromhex("02005e000a01")  # locally administered
+HOST_MAC = bytes.fromhex("02005e000a02")
+SENSOR_UDP_PORT = 8010
+
+
+def ip_checksum(header: bytes) -> int:
+    total = sum(struct.unpack(f"!{len(header) // 2}H", header))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+
+def ethernet_frame(payload: bytes, port: int, ident: int) -> bytes:
+    """Ethernet II / IPv4 (DF, no options) / UDP (checksum 0: none) carrying payload to port."""
+    udp = struct.pack("!HHHH", SENSOR_UDP_PORT, port, 8 + len(payload), 0) + payload
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), ident & 0xFFFF, 0x4000, 64, 17, 0,
+                     SENSOR_ADDR, HOST_ADDR)
+    ip = ip[:10] + struct.pack("!H", ip_checksum(ip)) + ip[12:]
+    return HOST_MAC + SENSOR_MAC + struct.pack("!H", 0x0800) + ip + udp
+
+
+def pcap_file(packets, port: int) -> bytes:
+    """Classic pcap: header (magic d4 c3 b2 a1, 2.4, snaplen 65535, Ethernet), 16-byte records."""
+    out = [struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)]
+    for n, pkt in enumerate(packets):
+        frame = ethernet_frame(pkt, port, n)
+        ts = int(START_US) + n * 500
+        out.append(struct.pack("<IIII", ts // 1_000_000, ts % 1_000_000, len(frame), len(frame)))
+        out.append(frame)
+    return b"".join(out)
+
+
+def _block(kind: int, body: bytes) -> bytes:
+    body += b"\0" * (-len(body) % 4)
+    length = 12 + len(body)
+    return struct.pack("<II", kind, length) + body + struct.pack("<I", length)
+
+
+def pcapng_file(packets, port: int) -> bytes:
+    """pcapng: section header, one Ethernet interface, enhanced packet blocks."""
+    out = [_block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1)),
+           _block(1, struct.pack("<HHI", 1, 0, 65535))]
+    for n, pkt in enumerate(packets):
+        frame = ethernet_frame(pkt, port, n)
+        ts = int(START_US) + n * 500
+        out.append(_block(6, struct.pack("<IIIII", 0, ts >> 32, ts & 0xFFFFFFFF, len(frame),
+                                         len(frame)) + frame))
+    return b"".join(out)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("output")
     ap.add_argument("--frames", type=int, default=60)
     ap.add_argument("--packets-per-frame", type=int, default=10)
     ap.add_argument("--points-per-packet", type=int, default=200)
+    ap.add_argument("--format", choices=("inno_pc", "pcap", "pcapng"), default="inno_pc")
+    ap.add_argument("--port", type=int, default=SENSOR_UDP_PORT, help="UDP destination (pcap)")
     a = ap.parse_args()
-    n = 0
+    packets = list(frames(a.frames, a.packets_per_frame, a.points_per_packet))
+    n = len(packets)
     with open(a.output, "wb") as out:
-        for pkt in frames(a.frames, a.packets_per_frame, a.points_per_packet):
-            out.write(pkt)
-            n += 1
-    print(f"fake_seyond: wrote {n} packets, {a.frames} frames of "
+        if a.format == "pcap":
+            out.write(pcap_file(packets, a.port))
+        elif a.format == "pcapng":
+            out.write(pcapng_file(packets, a.port))
+        else:
+            out.write(b"".join(packets))
+    print(f"fake_seyond: wrote {n} packets ({a.format}), {a.frames} frames of "
           f"{a.packets_per_frame * a.points_per_packet} points at {RANGE_M} m to {a.output}")
 
 
