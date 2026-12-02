@@ -78,7 +78,7 @@ History: before `feat/dualdriver` merged, **5 passed, 2 skipped, 12 xfailed**; a
 since 2026-08-31) 19 tests, of which `test_fatal_error_reconnect_gated_on_continue_live` failed
 until C9 replaced it. Expected with C9 (`feat/driver-contract`): **159 passed** (no skip, no
 xfail), `tests/regression` and `tests/legacy` included. With sensor-tool (`feat/sensor-tool`):
-**222 passed**. With recording playback (`feat/recording-playback`): **362 passed**. sensor-tool has never been run against a real sensor; its fake's `sources` keys,
+**222 passed**. With recording playback (`feat/recording-playback`): **363 passed**. sensor-tool has never been run against a real sensor; its fake's `sources` keys,
 quoted `ntp_server`, `get_time_sync_type` and the `network_reply="seyond"` replies are as a Robin-W
 and a Falcon K answered by hand on 2 Dec 2026, and the other `get_network` forms are choices of the
 test.
