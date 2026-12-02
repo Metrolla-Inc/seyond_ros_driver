@@ -181,6 +181,9 @@ class DriverLidar {
   // for generic lidar
   bool anglehv_table_init_{false};
   std::vector<char> anglehv_table_;
+  // Metrolla: compact packets seen without the table, and when that was last logged.
+  uint64_t table_failures_{0};
+  std::chrono::steady_clock::time_point table_failure_logged_{};
 
   pcl::PointCloud<SeyondPoint>::Ptr pcl_pc_ptr;
   uint64_t reserve_size_{100000};
