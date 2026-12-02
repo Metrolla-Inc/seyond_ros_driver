@@ -28,7 +28,8 @@ KEYS = {"sensor_tool", "vendor", "command", "ip", "outcome", "exit_code", "messa
 NET = ["--new-ip", B, "--netmask", MASK, "--gateway", "0.0.0.0"]
 DEST = ["--dest-ip", "127.0.0.1", "--data-port", "8010"]
 PTP = ["--transport", "UDPv4", "--domain", "0", "--delay-mechanism", "E2E", "--timescale", "TAI", "--profile", "1588v2", "--clock-source", "ptp"]
-SETS = {"set-net": NET, "set-dest": DEST, "set-ptp": PTP}
+NTP = ["--source", "ntp", "--ntp-server", "127.0.0.1"]
+SETS = {"set-net": NET, "set-dest": DEST, "set-ptp": PTP, "set-time": NTP}
 NUMBERS = "set_network 127 0 61 2 255 0 0 0 0 0 0 0"
 
 # What metrolla-hostd accepts from a tool: metrolla-edge src/metrolla_edge/sensor_program.py,
@@ -104,11 +105,13 @@ def test_get_net_reports_what_the_sensor_says():
             "net": {"ip": A, "netmask": MASK, "gateway": "127.0.0.254"},
             "dest": {"ip": "127.0.0.1", "data_port": 8010, "persistent": False, "message_port": 8010, "status_port": 8010},
             "ptp": {"clock_source": "ptp", "profile": "1588v2", "transport": "UDPv4", "domain": None, "status": None,
-                    "ptp_automotive": 0, "time_stamping": 0, "delay_mechanism": "E2E", "time_source": "ptp"},
+                    "ptp_automotive": 0, "time_stamping": 0, "ptp_en": None, "ntp_en": None, "gps_pps_en": None,
+                    "delay_mechanism": "E2E", "time_source": "ptp"},
+            "time": {"source": None, "ntp_server": None, "ptp_en": None, "ntp_en": None, "gps_pps_en": None, "sync": None},
             "channel": "tcp8002+http"}
         assert answer["identity"]["serial"] == "SEY-FAKE-0001" and answer["warnings"] == []
         assert fake.received == ["get_network", "get_i_config time", "get_status"]
-        assert answer["sessions"] == {"command": 3, "http": 4, "max_concurrent": 1}
+        assert answer["sessions"] == {"command": 3, "http": 5, "max_concurrent": 1}
 
 
 def test_a_sensor_on_gptp_and_its_own_clock_is_reported_so():
@@ -249,10 +252,14 @@ def test_a_writer_is_made_only_in_a_run_that_writes_with_the_driver_stopped():
         assert stop.value.outcome == "refused"
     args = sensor_tool.parse_arguments(["set-ptp", "--ip", A, *PTP, "--driver-stopped"])
     writer = sensor_tool.Writer(sensor_tool.Run(args, sensor_tool.blank("seyond"), sensor_tool.Sessions(("command",), ("http",))))
-    with pytest.raises(RuntimeError):  # the only [time] writes are the two keys, to 0 or 1
-        writer.set_time(A, "ntp_en", 1)
+    with pytest.raises(RuntimeError):  # the only [time] writes: the PTP-client and source keys to 0 or 1, and an NTP server address
+        writer.set_time(A, "gps_baudrate", 9600)
     with pytest.raises(RuntimeError):
         writer.set_time(A, "time_stamping", 2)
+    with pytest.raises(RuntimeError):
+        writer.set_time(A, "ntp_server", "ntp.example.invalid")
+    with pytest.raises(RuntimeError):
+        writer.set_time(A, "ntp_server", '"10.0.0.1" reboot')
 
 
 def test_never_two_control_connections_at_once():
@@ -377,7 +384,125 @@ def test_a_sensor_without_the_time_settings_is_unsupported():
         assert status == 3 and [u["setting"] for u in answer["unsupported"]] == ["ptp"] and fake.writes() == []
 
 
+# --- the clock source: set-time, and set-ptp on a sensor with the source keys ---------------------------
+# The fake's `sources` are the [time] keys of the firmwares tried on 2 Dec 2026 (Robin-W rwg-release-2835,
+# Falcon K falconk2c-215): ptp_en, ntp_en, gps_pps_en, ntp_server (quoted), and get_time_sync_type over HTTP.
+
+
+def test_set_time_ntp_writes_the_quoted_server_then_the_source_reads_back_and_is_idempotent():
+    with FakeSeyond(A, sources="host") as fake:
+        answer, status = run(fake, "set-time", "--ip", A, *NTP, expect="set")
+        assert status == 0 and answer["verified"] is True and answer["reboot"] == "none"
+        assert fake.writes() == ['set_i_config time ntp_server "127.0.0.1"', "set_i_config time ntp_en 1"]
+        assert answer["changed"] == ["time.ntp_server", "time.ntp_en", "time.source"]
+        assert answer["before"]["time"]["source"] == "host" and answer["before"]["time"]["ntp_server"] == "10.42.0.21"
+        assert answer["after"]["time"] == {"source": "ntp", "ntp_server": "127.0.0.1", "ptp_en": 0, "ntp_en": 1, "gps_pps_en": 0,
+                                           "sync": "ntp-locked"}
+        assert answer["after"]["ptp"]["clock_source"] == "ntp" and answer["after"]["ptp"]["time_source"] == "ntp"
+        assert answer["warnings"] == []
+        answer, status = run(fake, "set-time", "--ip", A, *NTP, expect="unchanged")
+        assert status == 0 and len(fake.writes()) == 2
+
+
+def test_set_time_turns_the_other_source_off_first():
+    with FakeSeyond(A, sources="ptp") as fake:
+        answer, _ = run(fake, "set-time", "--ip", A, *NTP, expect="set")
+        assert fake.writes() == ["set_i_config time ptp_en 0", 'set_i_config time ntp_server "127.0.0.1"', "set_i_config time ntp_en 1"]
+        assert answer["before"]["time"]["source"] == "ptp" and answer["after"]["time"]["source"] == "ntp"
+
+
+def test_set_time_host_warns_that_the_clock_is_lost_at_every_restart():
+    with FakeSeyond(A, sources="ntp") as fake:
+        answer, _ = run(fake, "set-time", "--ip", A, "--source", "host", expect="set")
+        assert fake.writes() == ["set_i_config time ntp_en 0"]  # the server is left as it is
+        assert answer["after"]["time"]["source"] == "host" and answer["after"]["time"]["ntp_server"] == "10.42.0.21"
+        assert any("loses the sensor's time at every restart" in w for w in answer["warnings"])
+
+
+def test_get_net_warns_about_the_host_source_and_not_about_ntp():
+    with FakeSeyond(A, sources="host") as fake:
+        answer, _ = run(fake, "get-net", "--ip", A, expect="reported")
+        assert answer["after"]["time"]["source"] == "host" and answer["after"]["time"]["sync"] == "host"
+        assert any("run NTP from the unit" in w for w in answer["warnings"])
+    with FakeSeyond(A, sources="ntp") as fake:
+        answer, _ = run(fake, "get-net", "--ip", A, expect="reported")
+        assert answer["after"]["time"]["source"] == "ntp" and answer["warnings"] == []
+
+
+def test_set_time_ptp_makes_ptp_the_source_and_leaves_the_client_settings_to_set_ptp():
+    with FakeSeyond(A, sources="host") as fake:
+        answer, _ = run(fake, "set-time", "--ip", A, "--source", "ptp", expect="set")
+        assert fake.writes() == ["set_i_config time ptp_en 1"] and answer["after"]["time"]["sync"] == "ptp-init"
+        assert any("are set-ptp's" in w for w in answer["warnings"])
+
+
+def test_an_ntp_server_that_does_not_answer_is_set_with_a_warning():
+    with FakeSeyond(A, sources="host", ntp_answers=False) as fake:
+        answer, status = run(fake, "set-time", "--ip", A, *NTP, expect="set", verify="0.3")
+        assert status == 0 and answer["after"]["time"]["sync"] == "ntp-init"
+        assert any("not locked to 127.0.0.1" in w and "UDP 123" in w for w in answer["warnings"])
+
+
+def test_a_server_the_sensor_refuses_fails_and_the_source_is_not_turned_on():
+    """Regression, 2 Dec 2026: unquoted, `ntp_server 172.168.1.100` was answered `Invalid command
+    parameters.` and NTP was turned on with the old, unreachable server."""
+    fake = FakeSeyond(A, sources="host")
+    with fake:
+        original = fake._reply
+        fake._reply = lambda text: ("Invalid command parameters.", None) if "ntp_server" in text else original(text)
+        answer, status = run(fake, "set-time", "--ip", A, *NTP, expect="failed")
+        assert status == 1 and "refused set_i_config time ntp_server" in answer["message"]
+        assert fake.writes() == ['set_i_config time ntp_server "127.0.0.1"'] and fake.time["ntp_en"] == 0
+
+
+@pytest.mark.parametrize("words, outcome", [
+    (["--source", "ntp"], "refused"),
+    (["--source", "host", "--ntp-server", "127.0.0.1"], "refused"),
+    (["--source", "ntp", "--ntp-server", "ntp.example.invalid"], "refused"),
+    (["--source", "gps"], "unsupported"),
+    (["--source", "file"], "refused"),
+])
+def test_set_time_arguments_are_checked_before_anything_is_sent(words, outcome):
+    with FakeSeyond(A, sources="host") as fake:
+        answer, _ = run(fake, "set-time", "--ip", A, *words, expect=outcome)
+        assert answer["sessions"] == {"command": 0, "http": 0, "max_concurrent": 0} and answer["command"] == "set-time"
+        assert fake.received == [] and fake.requests == []
+
+
+def test_set_time_on_a_sensor_without_the_source_keys_is_unsupported():
+    with FakeSeyond(A) as fake:
+        answer, status = run(fake, "set-time", "--ip", A, *NTP, expect="unsupported")
+        assert status == 3 and [u["setting"] for u in answer["unsupported"]] == ["time.source"] and fake.writes() == []
+
+
+def test_set_time_dry_run_says_what_would_change_and_writes_nothing():
+    with FakeSeyond(A, sources="ptp") as fake:
+        answer, status = run(fake, "set-time", "--ip", A, *NTP, "--dry-run", expect="changes")
+        assert status == 2 and answer["changed"] == ["time.ptp_en", "time.ntp_server", "time.ntp_en", "time.source"]
+        assert fake.writes() == []
+
+
+def test_set_ptp_also_makes_ptp_the_source_where_the_keys_exist():
+    with FakeSeyond(A, sources="ntp", automotive=0, stamping=0) as fake:
+        answer, _ = run(fake, "set-ptp", "--ip", A, *PTP, expect="set")
+        assert fake.writes() == ["set_i_config time ntp_en 0", "set_i_config time ptp_en 1"]
+        assert answer["after"]["ptp"]["clock_source"] == "ptp" and answer["after"]["time"]["source"] == "ptp"
+        assert not any("no key that chooses it" in w for w in answer["warnings"])
+        run(fake, "set-ptp", "--ip", A, *PTP, expect="unchanged")
+
+
 # --- set-net ----------------------------------------------------------------------------------------
+
+
+def test_set_net_as_the_real_sensors_answered_stored_then_taken_at_a_restart():
+    """Both firmwares tried on 2 Dec 2026: the twelve-number form is taken, the reply asks for a power
+    cycle, get_network at the old address says the new values at once, and the address is taken at
+    `reboot 1`."""
+    with FakeSeyond(A, network_reply="seyond", apply="restart") as fake:
+        answer, status = run(fake, "set-net", "--ip", A, *NET, expect="set")
+        assert status == 0 and answer["reboot"] == "sent" and answer["answers_at"] == B
+        assert fake.writes() == [NUMBERS, "reboot 1"]
+        assert answer["after"]["net"] == {"ip": B, "netmask": MASK, "gateway": None}
 
 
 def test_set_net_moves_the_sensor_reads_back_and_is_idempotent():

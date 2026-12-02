@@ -1,5 +1,17 @@
 # CHANGELOG 
 
+## [Unreleased]
+
+### Added
+- sensor-tool `set-time --source host|ntp|ptp [--ntp-server B]` (Seyond only): sets the clock
+  source by the `[time]` keys `ptp_en`, `ntp_en`, `gps_pps_en` and the quoted `ntp_server`, reads
+  it back, and for NTP waits for the lock (`get_time_sync_type` 11).
+- `get-net` reports the clock source (`time`) and warns when it is the host: that source loses the
+  sensor's time at every restart.
+
+### Changed
+- `set-ptp` also makes PTP the clock source on a sensor whose `[time]` has the source keys.
+
 ## [v1.0.0] (2025-02-19)
 
 ### Added
