@@ -69,7 +69,7 @@ what it accepts.
 |---|---|---|---|---|
 | `METROLLA_DRIVER_CONTRACT` | yes | `1` | — | contract mode |
 | `LIDAR_MODEL` | yes | `robin-w`, `robin-elite` (`robin-e1x`), `robin-e2`, `falcon-k1`, `falcon-k2`, `falcon-k24`; any case, optional `seyond-`, `-`/`_` ignored. `hb-d1`/`hummingbird` refused (-hb image), `robin`/`falcon` refused (ambiguous) | — | a check and the file header; the SDK identifies the sensor itself |
-| `SENSOR_IP` | yes | the sensor's IPv4 address, unicast | — | `lidar_ip` (the SDK drops UDP from other sources) |
+| `SENSOR_IP` | yes (optional with `RECORDING_FILE`) | the sensor's IPv4 address, unicast | — | `lidar_ip` (the SDK drops UDP from other sources); with a recording `""` when unset, never contacted |
 | `SENSOR_ID` | no | `^[a-z][a-z0-9_]{0,30}$` without `__` | none | namespace `/<id>` and `lidar_name` |
 | `DATA_PORT` | no | 1024-65535 | 8010 | `udp_port` (always UDP data) |
 | `DEVICE_PORT` | no | 1024-65535 | 8010 | `port` (the sensor's TCP command port; equal to `DATA_PORT` is fine) |
@@ -80,13 +80,18 @@ what it accepts.
 | `PUBLISH_SCAN` | no | false values only | — | the driver has no LaserScan |
 | `SEYOND_RUN_DIR` | no | an absolute path | `/tmp/seyond` | where `config.yaml` is written |
 | `DUAL_LIDAR` | no | unset, empty or false | — | one container per sensor (each with its own `DATA_PORT`) |
+| `RECORDING_FILE` | no | an absolute path under `/var/lib/metrolla/recordings/` (letters, digits, `_ . - /`, no `.`/`..` components, at most 255 characters), a readable regular file there | unset = live sensor | `pcap_file` (recording playback, below) |
+| `RECORDING_FORMAT` | with `RECORDING_FILE` | `pcap` (any case); `pcapng` refused by name ("convert on the host: editcap -F pcap") | — | a check; refused without `RECORDING_FILE` |
+| `RECORDING_LOOP` | no | `1` or `0` | `1` | `file_rewind: -1` (loop for ever) or `0` (play once); refused without `RECORDING_FILE` |
+| `RECORDING_METADATA` | — | refused, any value: Ouster recordings only | — | — |
 
-- Fixed in every render: `continue_live: true` (gotcha 4), UDP data, no file/pcap source,
-  `packet_topic: iv_packets` (relative); every other key is the vendor `config.yaml` value.
+- Fixed in every render: `continue_live: true` (gotcha 4), UDP data, no file source except
+  `pcap_file` with `RECORDING_FILE`, `packet_rate: 10000` (1.0x), `packet_topic: iv_packets`
+  (relative); every other key is the vendor `config.yaml` value.
 - Empty values refused; typos and other drivers' names refused with "did you mean" (`LIDAR_IPS` ->
   `SENSOR_IP`, `UDP_PORT` -> `DATA_PORT`, ...) for names starting `SEYOND_`, `LIDAR_`, `SENSOR_`,
   `DATA_`, `DEVICE_`, `HOST_`, `TIME_`, `FRAME_`, `POINTCLOUD_`, `POINT_`, `PUBLISH_`, `UDP_`,
-  `DUAL_`, `CONTINUE_`. `METROLLA_*`, `ROS_*`, `RMW_*`, `FASTRTPS_*`, `HOME`, `TZ` pass through.
+  `DUAL_`, `CONTINUE_`, `RECORDING_`. `METROLLA_*`, `ROS_*`, `RMW_*`, `FASTRTPS_*`, `HOME`, `TZ` pass through.
 - Any uid (97000 in the product), read-only root with a tmpfs `/tmp` (else "cannot write"), host
   network and IPC, `cap_drop: [ALL]`, `no-new-privileges`; no privileges or `NET_ADMIN` needed. No
   health check is built in (it would change legacy containers); compose can use
@@ -94,6 +99,70 @@ what it accepts.
 - Without a sensor the node stays up and retries `inno_lidar_start` every 10 s (continue_live).
 - `seyond_node` exits with status **0** when its YAML does not parse (vendor code): a
   `restart: on-failure` policy would not restart it. The contract's render always parses.
+
+### Recording playback (`RECORDING_FILE`, from v1.0.4-metrolla.3)
+
+Contract mode only. With `RECORDING_FILE` the driver replays a classic pcap recording of a Seyond's
+UDP stream instead of a sensor, publishing on the same topic, frame and namespace as live
+(`SENSOR_ID`, `FRAME_ID`, `POINTCLOUD_TOPIC` as above). Legacy mode ignores every `RECORDING_*`
+variable, as the released image does (`tests/legacy/cases/resort-retail-recording-vars.env`).
+
+```yaml
+    volumes: [/var/lib/metrolla/recordings:/var/lib/metrolla/recordings:ro]
+    environment:
+      METROLLA_DRIVER_CONTRACT: 1
+      LIDAR_MODEL: seyond-robin-w
+      SENSOR_ID: dock_west
+      DATA_PORT: 8010                        # the port the sensor sent to in the recording
+      RECORDING_FILE: /var/lib/metrolla/recordings/dock_west.pcap
+      RECORDING_FORMAT: pcap
+      RECORDING_LOOP: 1                      # default; 0 = play once
+```
+
+What the driver does (read from the source; the line numbers move, the tests pin the text):
+
+- `pcap_file` non-empty makes `DriverLidar::setup_lidar` take the pcap path before live
+  (`driver_lidar.cc`): `inno_lidar_open_ctx` with `SOURCE_PCAP`. `InnoLidarClient(name, ctx)` creates
+  `LidarClientCommunication` (the HTTP on TCP 8010 and the commands on TCP 8002) only for TCP and
+  UDP sources, so with a recording nothing asks a sensor anything (`is_live_lidar_()` is false:
+  no `before_read_start` HTTP, no `set_udp_ports_ip`), and `PcapInput` binds no UDP socket. The
+  smoke tier runs it with `--network none` and finds no socket on 8010 or 8002.
+- `SENSOR_IP` is therefore optional. `lidar_ip` is only copied into the pcap reader's parameters
+  (it must be shorter than 16 characters); `PcapInput` does not filter by source address, so `""`
+  is rendered when `SENSOR_IP` is unset. `DEVICE_PORT` is rendered and unused.
+- `continue_live` does nothing for a file: it gates only the retry of `inno_lidar_start`, which
+  does not open the file (the read thread does). Kept `true` as in every render.
+- `packet_rate: 10000` is 1.0x: playback is paced by the packets' own `ts_start_us`, never by the
+  pcap records' timestamps (which the SDK does not read). Clouds carry the recorded time, so each
+  loop goes back in time.
+- `file_rewind: -1` loops for ever; `0` plays the file once, then the node stays up and publishes
+  nothing (the read stage ends with "reach file end"; for Lane 1 to verify on the bench).
+- The reader keeps only IPv4/UDP datagrams to `udp_port` (`driver_lidar.cc` sets data, status
+  and message port all to `DATA_PORT`), one InnoDataPacket per datagram, IP fragments reassembled.
+
+The start-up check (`inspect_recording` in `docker/seyond_env.py`, before the driver is started;
+also run by `check`, whose `--json` reports `recording`: file, format, loop and what the scan found).
+`PcapInput` `fread()`s the 24-byte header in host byte order (little-endian on amd64/arm64) with no
+magic check, and a file it cannot open makes the read stage retry at once, for ever. Refused, one
+line naming `RECORDING_FILE`, exit 1:
+
+| File | Why |
+|---|---|
+| missing, not a regular file, unreadable by the driver's uid, a link out of the directory | the SDK would spin on it |
+| pcapng (`0a 0d 0d 0a`) | not classic pcap: `editcap -F pcap IN.pcapng OUT.pcap` |
+| big-endian pcap (`a1 b2 c3 d4`, `a1 b2 3c 4d`), modified pcap (`a1 b2 cd 34`), anything else | link type and lengths would be misread |
+| link type other than 1 (Ethernet) or 113 (Linux cooked); `tcpdump -i any` on libpcap 1.10+ writes 276 | "pcap datalink not supported" |
+| a record longer than 65536 bytes | the reader's buffer is 65536 bytes |
+| no IPv4/UDP packet to `DATA_PORT` in the first 64 MiB (the ports it does hold are named, most common first) | every packet would be dropped |
+| packets to `DATA_PORT` captured cut short (`-s` below the packet size) | the reader would copy past them |
+
+Little-endian microsecond (`d4 c3 b2 a1`) and nanosecond (`4d 3c b2 a1`) pcap are both read: the
+record timestamps are unused. Not verified: a real Seyond recording (none exists in Metrolla's
+repositories; the smoke tier uses `fake_seyond.py --format pcap`), and recordings in compact
+(spherical) format without an angle table in the stream: the SDK fetches the table over HTTP only
+from a live sensor (or takes it from a table packet in the stream), otherwise the driver converts
+without it and logs "Get Generic Compact Table failed" for every compact packet
+(`hv_table_file` is not part of the contract).
 
 metrolla-edge's driver template would pass (instead of today's bind-mounted `config.yaml` and
 `command`):

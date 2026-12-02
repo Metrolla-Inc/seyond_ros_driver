@@ -1,6 +1,22 @@
 # CHANGELOG 
 
-## [Unreleased]
+## [Unreleased] (next tag: v1.0.4-metrolla.3)
+
+### Added
+- Contract mode: recording playback from a classic pcap file. `RECORDING_FILE` (a file under
+  `/var/lib/metrolla/recordings/`), `RECORDING_FORMAT=pcap` (required with it; `pcapng` refused by
+  name: convert with `editcap -F pcap`), `RECORDING_LOOP=1|0` (default 1, loop) render
+  `pcap_file` and `file_rewind`; `RECORDING_METADATA` is refused (Ouster only). `SENSOR_IP` is
+  optional then and no sensor is contacted (the SDK opens no HTTP, TCP or UDP socket for a pcap
+  source). The file is checked before the driver starts: pcapng, big-endian and modified pcap,
+  link types other than Ethernet and Linux cooked, records over 65536 bytes, packets cut short,
+  and a file with no IPv4/UDP packet to `DATA_PORT` in its first 64 MiB (the ports it holds are
+  named) are refused with one line naming `RECORDING_FILE`. `check --json` reports `recording`.
+  `RECORDING_` joins the strict "did you mean" prefixes. Legacy mode is unchanged.
+- `docker/smoke/fake_seyond.py --format pcap|pcapng --port P`; the smoke tier replays the synthetic
+  Robin-W as a pcap through the contract with `--network none`.
+
+## [v1.0.4-metrolla.2] (2026-12-02)
 
 ### Added
 - sensor-tool `set-time --source host|ntp|ptp [--ntp-server B]` (Seyond only): sets the clock
