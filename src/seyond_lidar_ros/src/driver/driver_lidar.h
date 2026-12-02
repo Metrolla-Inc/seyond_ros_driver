@@ -91,6 +91,8 @@ struct LidarConfig {
   std::string hv_table_file = "";
   int32_t packet_rate = 10000;
   int32_t file_rewind = 0;
+  // Metrolla: stamp clouds with the host clock, keeping the recorded spacing (recording playback).
+  bool stamp_host_time = false;
 
   double max_range = 2000.0;  // unit: meter
   double min_range = 0.1;     // unit: meter

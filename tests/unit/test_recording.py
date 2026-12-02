@@ -394,7 +394,7 @@ def test_check_json_reports_recording_mode(recordings, capsys):
     put(recordings, GOOD)
     assert s.main(["check", "--json"], dict(REC, RECORDING_LOOP="0")) == 0
     j = json.loads(capsys.readouterr().out)
-    assert j["recording"] == {"file": DIR + "a.pcap", "format": "pcap", "loop": False,
+    assert j["recording"] == {"file": DIR + "a.pcap", "format": "pcap", "loop": False, "stamps": "now",
                               "linktype": "1 (EN10MB)", "timestamps": "microsecond",
                               "scanned_packets": 3, "scanned_whole_file": True,
                               "udp_packets_to_data_port": 3}
@@ -439,3 +439,38 @@ def test_run_never_execs_with_a_missing_file(monkeypatch, tmp_path):
     StageClientRead::process_job_ loops): the contract refuses before the driver starts."""
     monkeypatch.setattr(s.os, "execve", lambda *a: pytest.fail("must not exec"))
     assert s.main(["run"], dict(REC, SEYOND_RUN_DIR=str(tmp_path))) == 1
+
+
+# ── RECORDING_STAMPS (Lane 2, 2 Dec 2026: demo units judge clouds by stamp age) ─────────────────
+
+
+def test_recording_stamps_default_to_host_time(recordings):
+    put(recordings, GOOD)
+    lidar = yaml.safe_load(s.render(s.parse(REC)))["lidars"][0]["lidar"]
+    assert lidar["stamp_host_time"] is True
+
+
+@pytest.mark.parametrize("value, host", [("now", True), ("NOW", True), ("recorded", False)])
+def test_recording_stamps_values(recordings, value, host):
+    put(recordings, GOOD)
+    settings = s.parse(dict(REC, RECORDING_STAMPS=value))
+    assert settings.recording.stamps == value.lower()
+    assert yaml.safe_load(s.render(settings))["lidars"][0]["lidar"]["stamp_host_time"] is host
+
+
+@pytest.mark.parametrize("value", ["host", "sensor", "1", " now"])
+def test_recording_stamps_refuses_other_values(recordings, value):
+    put(recordings, GOOD)
+    with pytest.raises(s.Refused) as e:
+        s.parse(dict(REC, RECORDING_STAMPS=value))
+    assert any(p.startswith("RECORDING_STAMPS=") and "now or recorded" in p for p in e.value.problems)
+
+
+def test_recording_stamps_without_a_file_is_refused():
+    with pytest.raises(s.Refused) as e:
+        s.parse(dict(LIVE, RECORDING_STAMPS="now"))
+    assert any("RECORDING_STAMPS" in p and "without RECORDING_FILE" in p for p in e.value.problems)
+
+
+def test_a_live_render_has_no_stamp_key():
+    assert "stamp_host_time" not in s.render(s.parse(LIVE))

@@ -128,7 +128,7 @@ def model_list() -> str:
 REQUIRED = ("LIDAR_MODEL", "SENSOR_IP")
 OPTIONAL = ("SENSOR_ID", "DATA_PORT", "DEVICE_PORT", "HOST_IP", "FRAME_ID", "POINTCLOUD_TOPIC",
             "TIME_MODE", "PUBLISH_SCAN", "SEYOND_RUN_DIR", "RECORDING_FILE", "RECORDING_FORMAT",
-            "RECORDING_LOOP")
+            "RECORDING_LOOP", "RECORDING_STAMPS")
 COMPAT = ("DUAL_LIDAR",)  # this image's legacy dual flag: only false in contract mode
 # Names of the shared recording contract that this image refuses (always, any value).
 NOT_HERE = ("RECORDING_METADATA",)
@@ -156,6 +156,8 @@ ACCEPTED = {
     "RECORDING_FILE": f"the absolute path of a classic pcap file under {RECORDINGS_DIR}",
     "RECORDING_FORMAT": "pcap (with RECORDING_FILE)",
     "RECORDING_LOOP": "1 (loop, the default) or 0 (play once), with RECORDING_FILE",
+    "RECORDING_STAMPS": "now (host time with the recorded spacing, the default) or recorded, with "
+                        "RECORDING_FILE",
 }
 
 _PORT_RE = re.compile(r"[1-9][0-9]{0,4}")
@@ -174,6 +176,7 @@ class Recording:
     file: str
     format: str
     loop: bool
+    stamps: str = "now"  # now: host clock, recorded spacing; recorded: the packets' own time
     facts: dict = field(default_factory=dict)  # what the start-up check found in the file
 
 
@@ -466,12 +469,24 @@ def parse(env: Mapping[str, str]) -> Settings:
                             "file in a loop, the default) or 0 (play it once)")
         else:
             loop = rec_loop == "1"
+    stamps = "now"
+    rec_stamps = get("RECORDING_STAMPS")
+    if rec_stamps and not recording_mode:
+        problems.append(f"RECORDING_STAMPS={shown(rec_stamps)} is set without RECORDING_FILE; accepted: "
+                        "unset, or together with RECORDING_FILE")
+    elif rec_stamps:
+        if rec_stamps.lower() not in ("now", "recorded"):
+            problems.append(f"RECORDING_STAMPS={shown(rec_stamps)} is not now or recorded; accepted: now "
+                            "(clouds stamped with the host clock, keeping the recorded spacing; never "
+                            "back in time at a loop; the default) or recorded (the packets' own time)")
+        else:
+            stamps = rec_stamps.lower()
     if "RECORDING_METADATA" in env:
         problems.append(f"RECORDING_METADATA={shown(env['RECORDING_METADATA'])} is not used by this "
                         "image (Ouster recordings only: a Seyond recording carries what the driver "
                         "needs in its own packets); accepted: unset")
     if path_ok and fmt:
-        recording = Recording(file=rec_file, format=fmt, loop=loop)
+        recording = Recording(file=rec_file, format=fmt, loop=loop, stamps=stamps)
         if data_port is not None:
             found, facts = inspect_recording(rec_file, data_port)
             problems += found
@@ -690,7 +705,13 @@ def lidar_parameters(s: Settings) -> list[tuple[str, object]]:
         # packets' own timestamps; file_rewind -1 = loop for ever, 0 = play once.
         from_env["pcap_file"] = s.recording.file
         from_env["file_rewind"] = -1 if s.recording.loop else 0
-    return [(k, from_env[k] if v is ENV_SET or k in from_env else v) for k, v in LIDAR_PARAMS]
+    params = [(k, from_env[k] if v is ENV_SET or k in from_env else v) for k, v in LIDAR_PARAMS]
+    if s.recording:
+        # Metrolla key (driver_lidar.h, ros2_driver_adapter.hpp frameStampNs), only in recording
+        # mode so a live render stays the vendor's keys: true = host-clock stamps with the recorded
+        # spacing, re-anchored at each loop.
+        params.append(("stamp_host_time", s.recording.stamps == "now"))
+    return params
 
 
 def yaml_scalar(value: object) -> str:
@@ -748,7 +769,7 @@ def describe(s: Settings) -> dict:
         "host_ip": s.host_ip,
         "recording": None if not s.recording else {
             "file": s.recording.file, "format": s.recording.format, "loop": s.recording.loop,
-            **s.recording.facts},
+            "stamps": s.recording.stamps, **s.recording.facts},
         "argv": node_argv(s),
         "sources": dict(sorted(s.sources.items())),
     }

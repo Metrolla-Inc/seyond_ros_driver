@@ -43,5 +43,6 @@ lidars:
       yaw: 0.0
       roll: 0.0
       transform_matrix: ""
+      stamp_host_time: true
 # exec: /opt/metrolla/seyond/install/seyond/lib/seyond/seyond_node --ros-args -r __ns:=/dock_west -p config_path:=/tmp/seyond/config.yaml
 --- stderr

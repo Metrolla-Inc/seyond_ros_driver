@@ -13,8 +13,14 @@
   and a file with no IPv4/UDP packet to `DATA_PORT` in its first 64 MiB (the ports it holds are
   named) are refused with one line naming `RECORDING_FILE`. `check --json` reports `recording`.
   `RECORDING_` joins the strict "did you mean" prefixes. Legacy mode is unchanged.
+- Contract mode: `RECORDING_STAMPS=now|recorded` (default `now`, refused without `RECORDING_FILE`).
+  `now` stamps each cloud with the host clock keeping the recorded spacing, re-anchored at each loop
+  so stamps never go back; `recorded` keeps the packets' own time. Driver (ROS 2 adapter): the
+  Metrolla config key `stamp_host_time` (default false; absent from vendor files), rendered only in
+  recording mode.
 - `docker/smoke/fake_seyond.py --format pcap|pcapng --port P`; the smoke tier replays the synthetic
-  Robin-W as a pcap through the contract with `--network none`.
+  Robin-W as a pcap through the contract with `--network none`, checks host-time stamps across a
+  loop (150 clouds of a 100-frame file) and the recorded stamps with `RECORDING_STAMPS=recorded`.
 
 ## [v1.0.4-metrolla.2] (2026-12-02)
 

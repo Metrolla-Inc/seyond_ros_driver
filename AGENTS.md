@@ -83,6 +83,7 @@ what it accepts.
 | `RECORDING_FILE` | no | an absolute path under `/var/lib/metrolla/recordings/` (letters, digits, `_ . - /`, no `.`/`..` components, at most 255 characters), a readable regular file there | unset = live sensor | `pcap_file` (recording playback, below) |
 | `RECORDING_FORMAT` | with `RECORDING_FILE` | `pcap` (any case); `pcapng` refused by name ("convert on the host: editcap -F pcap") | — | a check; refused without `RECORDING_FILE` |
 | `RECORDING_LOOP` | no | `1` or `0` | `1` | `file_rewind: -1` (loop for ever) or `0` (play once); refused without `RECORDING_FILE` |
+| `RECORDING_STAMPS` | no | `now` or `recorded` (any case) | `now` | `stamp_host_time: true` (host-clock stamps keeping the recorded spacing) or `false` (the packets' own time); refused without `RECORDING_FILE` |
 | `RECORDING_METADATA` | — | refused, any value: Ouster recordings only | — | — |
 
 - Fixed in every render: `continue_live: true` (gotcha 4), UDP data, no file source except
@@ -117,6 +118,7 @@ variable, as the released image does (`tests/legacy/cases/resort-retail-recordin
       RECORDING_FILE: /var/lib/metrolla/recordings/dock_west.pcap
       RECORDING_FORMAT: pcap
       RECORDING_LOOP: 1                      # default; 0 = play once
+      RECORDING_STAMPS: now                  # default; recorded = the packets' own time
 ```
 
 What the driver does (read from the source; the line numbers move, the tests pin the text):
@@ -133,8 +135,17 @@ What the driver does (read from the source; the line numbers move, the tests pin
 - `continue_live` does nothing for a file: it gates only the retry of `inno_lidar_start`, which
   does not open the file (the read thread does). Kept `true` as in every render.
 - `packet_rate: 10000` is 1.0x: playback is paced by the packets' own `ts_start_us`, never by the
-  pcap records' timestamps (which the SDK does not read). Clouds carry the recorded time, so each
-  loop goes back in time.
+  pcap records' timestamps (which the SDK does not read). The SDK gives each frame the recorded time.
+- Stamps (`RECORDING_STAMPS`, Lane 2, 2 Dec 2026: a demo unit judges a cloud by its stamp age, and
+  tracking and TF dislike time going back). `now`, the default, renders the Metrolla key
+  `stamp_host_time: true` (`driver_lidar.h`, `yaml_tools.hpp`, `ros2_driver_adapter.hpp`
+  `frameStampNs`; the only vendor-code change for playback). Each cloud's stamp is then the host
+  clock with the recorded spacing: the offset (host - recorded) is set at the first cloud and
+  again whenever the recorded time goes back (a loop) or jumps more than 1 s ahead, so stamps never
+  go back in time. The per-point `timestamp` field keeps the recorded time. `recorded` renders
+  `false`: the packets' own time, as the vendor driver does, so each loop goes back in time. The
+  key is rendered only in recording mode (a live render is the vendor's keys), and a vendor file
+  without it means `false`. Only the ROS 2 adapter reads it (the image ships ROS 2 Jazzy).
 - `file_rewind: -1` loops for ever; `0` plays the file once, then the node stays up and publishes
   nothing (the read stage ends with "reach file end"; for Lane 1 to verify on the bench).
 - The reader keeps only IPv4/UDP datagrams to `udp_port` (`driver_lidar.cc` sets data, status

@@ -98,6 +98,8 @@ class YamlTools {
         tmp_config.hv_table_file = lidar_config["lidar"]["hv_table_file"].as<std::string>("");
         tmp_config.packet_rate = lidar_config["lidar"]["packet_rate"].as<int32_t>(10000);
         tmp_config.file_rewind = lidar_config["lidar"]["file_rewind"].as<int32_t>(0);
+        // Metrolla (recording playback): absent in the vendor files, so false there.
+        tmp_config.stamp_host_time = lidar_config["lidar"]["stamp_host_time"].as<bool>(false);
 
         tmp_config.max_range = lidar_config["lidar"]["max_range"].as<double>(2000.0);
         tmp_config.min_range = lidar_config["lidar"]["min_range"].as<double>(0.1);

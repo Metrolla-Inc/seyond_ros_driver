@@ -43,9 +43,11 @@ def test_every_rendered_key_is_read_by_the_driver_with_that_type():
 
 
 def test_every_key_the_driver_reads_is_rendered():
+    """Live renders every key the driver reads except the Metrolla recording key, which the
+    recording render adds (tests/unit/test_recording.py)."""
     doc = yaml.safe_load(s.render(s.parse(BASE)))
     assert set(reads("common")) == set(doc["common"])
-    assert set(reads("lidar")) == set(doc["lidars"][0]["lidar"])
+    assert set(reads("lidar")) == set(doc["lidars"][0]["lidar"]) | {"stamp_host_time"}
 
 
 def test_defaults_are_the_vendor_config_except_the_deliberate_ones():
@@ -74,10 +76,21 @@ def test_udp_port_selects_udp_data_and_continue_live_gates_the_start_retry():
 
 
 def test_clouds_carry_the_sensors_time():
-    """Why TIME_MODE=host is refused: the frame stamp is the packets' ts_start_us."""
+    """Why TIME_MODE=host is refused: the frame stamp is the packets' ts_start_us; only the Metrolla
+    key stamp_host_time (recording mode) changes it, and without the key it is the recorded time."""
     assert "frame_data.timestamp = frame_start_ts_;" in DRIVER
     assert "frame_start_ts_ = pkt->common.ts_start_us;" in DRIVER
-    assert "int64_t ts_ns = timestamp * 1000;" in ADAPTER
+    assert "int64_t ts_ns = frameStampNs(timestamp);" in ADAPTER
+    assert "const int64_t recorded_ns = static_cast<int64_t>(timestamp_us * 1000);" in ADAPTER
+    assert re.search(r"if \(!lidar_config_\.stamp_host_time\) \{\s*return recorded_ns;", ADAPTER)
+
+
+def test_host_time_stamps_reanchor_at_a_loop_and_never_go_back():
+    """stamp_host_time: the offset is reset when recorded time goes backwards (a loop) or jumps > 1 s."""
+    assert re.search(r"recorded_ns < last_recorded_ns_ \|\|\s*recorded_ns - last_recorded_ns_ > 1000000000LL",
+                     ADAPTER)
+    assert "stamp_offset_ns_ = host_ns - recorded_ns;" in ADAPTER
+    assert "return recorded_ns + stamp_offset_ns_;" in ADAPTER
 
 
 def test_image_layout_matches_the_contracts_paths():

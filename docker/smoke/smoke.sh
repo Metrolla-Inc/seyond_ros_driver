@@ -14,7 +14,8 @@
 #   5. Recording playback through the contract: fake_seyond.py's packets as a classic pcap file
 #      (UDP/IPv4/Ethernet to port 8010) mounted at /var/lib/metrolla/recordings, the image run with
 #      RECORDING_FILE and no SENSOR_IP, same restrictions but --network none (nothing to contact);
-#      PointCloud2 checked on the live topic, no socket on the sensor's ports. A pcapng is refused.
+#      PointCloud2 checked on the live topic (host-time stamps across a loop; RECORDING_STAMPS=recorded
+#      gives the recorded times), no socket on the sensor's ports. A pcapng is refused.
 #   6. sensor-tool: in the image, run with the host's options; a usage error and set-dest
 #      (unsupported on a Seyond) each print one JSON object. Nothing is contacted.
 set -euo pipefail
@@ -33,7 +34,7 @@ ok() { echo "ok: $*"; }
 # expect MESSAGE COMMAND...: ok when the command succeeds, a failure otherwise.
 expect() { local msg=$1; shift; if "$@"; then ok "$msg"; else fail "$msg"; fi; }
 cleanup() {
-    docker rm -f "$NAME" "$NAME-replay" >/dev/null 2>&1 || true
+    docker rm -f "$NAME" "$NAME-replay" "$NAME-replay2" >/dev/null 2>&1 || true
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -192,12 +193,25 @@ set +e
 docker run --rm --network "container:$NAME-replay" --ipc host --user 97000:97000 --read-only --tmpfs /tmp \
     --cap-drop ALL --security-opt no-new-privileges:true -e ROS_LOCALHOST_ONLY=1 -e ROS_HOME=/tmp/ros \
     -v "$HERE:/smoke:ro" --entrypoint bash "$IMAGE" -c \
-    'source /opt/ros/jazzy/setup.bash && python3 /smoke/check_cloud.py /west/iv_points seyond_west --clouds 3 --timeout 60' \
+    'source /opt/ros/jazzy/setup.bash && python3 /smoke/check_cloud.py /west/iv_points seyond_west --clouds 150 --timeout 60 --stamps now' \
     > "$WORK/check.json"
 code=$?
 set -e
 cat "$WORK/check.json"
-expect "3 PointCloud2 on /west/iv_points from the recording, --network none (exit $code)" test "$code" = 0
+expect "150 PointCloud2 on /west/iv_points from the recording, --network none, host-time stamps that never go back across a loop (exit $code)" test "$code" = 0
+# RECORDING_STAMPS=recorded: the packets' own time, as the vendor driver stamps them.
+docker run -d --name "$NAME-replay2" "${NONET[@]}" "${REPLAY_ENV[@]}" -e RECORDING_STAMPS=recorded "$IMAGE" > /dev/null
+set +e
+docker run --rm --network "container:$NAME-replay2" --ipc host --user 97000:97000 --read-only --tmpfs /tmp \
+    --cap-drop ALL --security-opt no-new-privileges:true -e ROS_LOCALHOST_ONLY=1 -e ROS_HOME=/tmp/ros \
+    -v "$HERE:/smoke:ro" --entrypoint bash "$IMAGE" -c \
+    'source /opt/ros/jazzy/setup.bash && python3 /smoke/check_cloud.py /west/iv_points seyond_west --clouds 3 --timeout 60 --stamps recorded' \
+    > "$WORK/check-recorded.json"
+code=$?
+set -e
+cat "$WORK/check-recorded.json"
+expect "RECORDING_STAMPS=recorded: 3 clouds stamped with the synthetic frame times (exit $code)" test "$code" = 0
+docker rm -f "$NAME-replay2" > /dev/null
 comm=$(docker exec "$NAME-replay" cat /proc/1/comm)
 expect "PID 1 is the driver ($comm)" test "$comm" = seyond_node
 docker run --rm -v "$WORK/rec:/var/lib/metrolla/recordings:ro" "${REPLAY_ENV[@]}" "$IMAGE" check | sed '$d' \

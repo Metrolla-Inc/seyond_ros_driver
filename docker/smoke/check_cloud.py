@@ -4,9 +4,12 @@
 Requires N clouds (after the first, which can be partial) on TOPIC with header.frame_id FRAME,
 fields x y z intensity among them, at least MIN_POINTS points each, every point RANGE_M from the
 sensor (the driver's coordinate_mode 3 only permutes axes), and header stamps 100 ms apart from the
-synthetic frames' start times. Prints a JSON summary; exit 0 on success, 1 otherwise.
+synthetic frames' start times (--stamps recorded, the default) or, with --stamps now (recording
+playback's RECORDING_STAMPS=now), stamps within 5 s of this host's clock, strictly increasing and
+spaced one frame (100 ms, +-20 ms) apart except at a loop, where they still never go back. Prints a
+JSON summary; exit 0 on success, 1 otherwise.
 
-Usage: check_cloud.py TOPIC FRAME [--clouds 3] [--min-points 2000] [--timeout 60]
+Usage: check_cloud.py TOPIC FRAME [--clouds 3] [--min-points 2000] [--timeout 60] [--stamps recorded|now]
 """
 
 from __future__ import annotations
@@ -53,11 +56,13 @@ def main() -> int:
     ap.add_argument("--clouds", type=int, default=3)
     ap.add_argument("--min-points", type=int, default=2000)
     ap.add_argument("--timeout", type=float, default=60.0)
+    ap.add_argument("--stamps", choices=("recorded", "now"), default="recorded")
     a = ap.parse_args()
     got: list[PointCloud2] = []
+    arrived: list[float] = []
     rclpy.init()
     node = rclpy.create_node("seyond_smoke_check")
-    node.create_subscription(PointCloud2, a.topic, got.append,
+    node.create_subscription(PointCloud2, a.topic, lambda m: (got.append(m), arrived.append(time.time())),
                              QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE))
     t0 = time.monotonic()
     while len(got) < a.clouds + 1 and time.monotonic() - t0 < a.timeout:
@@ -76,8 +81,20 @@ def main() -> int:
             problems.append(f"{c['points']} points, wanted at least {a.min_points}")
         if c["off_range"]:
             problems.append(f"{c['off_range']} points not {RANGE_M} m from the sensor")
-        if abs(c["frame_number"] - round(c["frame_number"])) > 1e-3 or c["frame_number"] < 0:
+        if a.stamps == "recorded" and (abs(c["frame_number"] - round(c["frame_number"])) > 1e-3
+                                       or c["frame_number"] < 0):
             problems.append(f"stamp {c['stamp']} is not a synthetic frame start")
+    if a.stamps == "now":
+        stamps = [m.header.stamp.sec + m.header.stamp.nanosec * 1e-9 for m in got[1:a.clouds + 1]]
+        for s, t in zip(stamps, arrived[1:a.clouds + 1]):
+            if abs(s - t) > 5.0:
+                problems.append(f"stamp {s:.3f} is {s - t:+.3f} s from this host's clock at arrival")
+        gaps = [b - a_ for a_, b in zip(stamps, stamps[1:])]
+        if any(g <= 0 for g in gaps):
+            problems.append(f"stamps go back or repeat: smallest step {min(gaps):.3f} s")
+        spaced = [g for g in gaps if abs(g - FRAME_S) <= 0.02]
+        if gaps and len(spaced) < len(gaps) - max(1, len(gaps) // 50):
+            problems.append(f"only {len(spaced)} of {len(gaps)} steps are one frame apart")
     print(json.dumps({"topic": a.topic, "clouds": clouds, "problems": problems}, indent=1))
     return 1 if problems else 0
 
