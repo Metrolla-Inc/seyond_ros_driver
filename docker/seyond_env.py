@@ -14,7 +14,10 @@ With RECORDING_FILE set (recording playback), the driver replays a classic pcap 
 /var/lib/metrolla/recordings/ instead of a sensor and never contacts one; the file is checked here,
 before the driver starts, against what the SDK's pcap reader can read (see inspect_recording). A
 recording of compact (sphere) data also needs the sensor's angle table, RECORDING_METADATA (see
-check_hv_table).
+check_hv_table). With RECORDING_STATE_FILE the playback state (playing/ended, loops_done) is written
+there: first here, before the driver starts, then by the driver (recording_state.hpp).
+
+MIN_RANGE and MAX_RANGE (live and recording alike) render the driver's min_range and max_range.
 
 Subcommands:
   run            validate, write the configuration, exec the driver (the default)
@@ -31,11 +34,14 @@ import difflib
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import stat
 import struct
 import sys
+import tempfile
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Mapping
@@ -61,6 +67,10 @@ DEFAULT_FRAME_ID = "seyond"  # vendor config.yaml frame_id
 # Relative on purpose: without SENSOR_ID it resolves to /iv_points, the vendor value the stack
 # reads; with SENSOR_ID it follows the node's namespace, so two sensors never share a topic.
 DEFAULT_TOPIC = "iv_points"
+# MIN_RANGE / MAX_RANGE: points nearer or farther (the point's radius, metres) are dropped by the
+# driver (driver_lidar.cc point_xyz_data_parse). The defaults are the vendor config.yaml values.
+DEFAULT_MIN_RANGE = 0.1  # vendor config.yaml min_range
+DEFAULT_MAX_RANGE = 2000.0  # vendor config.yaml max_range
 
 TRUE_WORDS = ("1", "true", "yes", "on")
 FALSE_WORDS = ("0", "false", "no", "off")
@@ -81,6 +91,15 @@ MAX_RECORDING_PATH = 255
 SCAN_BYTES = 64 * 1024 * 1024
 # stage_client_read_pcap.h: char pcap_pkt_data_[UDP_PACKET_MAX_SIZE], filled with fread(caplen).
 SDK_MAX_CAPLEN = 65536
+# RECORDING_STATE_FILE: where the playback state is written. The product mounts a writable directory
+# here (the root file system is read-only); the tests point STATE_FS_ROOT at a temporary one. The
+# same directory and name rule as the Hesai image (HesaiLidar_ROS_2.0 docker/hesai_env.py), so the
+# host renders one rule for every vendor.
+STATE_DIR = "/run/metrolla/recording-state/"
+STATE_FS_ROOT = STATE_DIR
+# The node is told the start time of the play through its environment (the first state is written
+# here, before the node starts, and the node keeps that start time). The Hesai image's name.
+STARTED_AT_ENV = "METROLLA_RECORDING_STARTED_AT"
 PCAP_HEADER = struct.Struct("<IHHiIII")  # PcapHeader (24 B), read in host order (little-endian)
 PCAP_RECORD = struct.Struct("<QII")  # PcapPktHeader (16 B): ts (unused by the SDK), caplen, len
 LINKTYPES = {1: "EN10MB", 113: "LINUX_SLL"}  # the only two read_next_packet_ handles
@@ -141,8 +160,9 @@ def model_list() -> str:
 
 REQUIRED = ("LIDAR_MODEL", "SENSOR_IP")
 OPTIONAL = ("SENSOR_ID", "DATA_PORT", "DEVICE_PORT", "HOST_IP", "FRAME_ID", "POINTCLOUD_TOPIC",
-            "TIME_MODE", "PUBLISH_SCAN", "SEYOND_RUN_DIR", "RECORDING_FILE", "RECORDING_FORMAT",
-            "RECORDING_LOOP", "RECORDING_STAMPS", "RECORDING_METADATA")
+            "TIME_MODE", "PUBLISH_SCAN", "SEYOND_RUN_DIR", "MIN_RANGE", "MAX_RANGE", "RECORDING_FILE",
+            "RECORDING_FORMAT", "RECORDING_LOOP", "RECORDING_STAMPS", "RECORDING_METADATA",
+            "RECORDING_STATE_FILE")
 COMPAT = ("DUAL_LIDAR",)  # this image's legacy dual flag: only false in contract mode
 # Names of the shared contract that this image refuses (always, any value): none today.
 NOT_HERE: tuple[str, ...] = ()
@@ -151,9 +171,11 @@ ALIASES = {"LIDAR_IP": "SENSOR_IP", "LIDAR_IPS": "SENSOR_IP", "DEVICE_IP": "SENS
            "LIDAR_TYPE": "LIDAR_MODEL", "SENSOR_MODEL": "LIDAR_MODEL", "FRAME_TOPIC": "POINTCLOUD_TOPIC",
            "TIME_SERVICE": "TIME_MODE", "HOST_ADDRESS": "HOST_IP", "UDP_PORT": "DATA_PORT",
            "LIDAR_PORT": "DEVICE_PORT", "SENSOR_PORT": "DATA_PORT", "LIDAR_NAME": "SENSOR_ID",
-           "POINT_CLOUD_TOPIC": "POINTCLOUD_TOPIC"}
+           "POINT_CLOUD_TOPIC": "POINTCLOUD_TOPIC", "MIN_DISTANCE": "MIN_RANGE",
+           "MAX_DISTANCE": "MAX_RANGE", "RECORDING_STATE": "RECORDING_STATE_FILE"}
 STRICT_PREFIXES = ("SEYOND_", "LIDAR_", "SENSOR_", "DATA_", "DEVICE_", "HOST_", "TIME_", "FRAME_",
-                   "POINTCLOUD_", "POINT_", "PUBLISH_", "UDP_", "DUAL_", "CONTINUE_", "RECORDING_")
+                   "POINTCLOUD_", "POINT_", "PUBLISH_", "UDP_", "DUAL_", "CONTINUE_", "RECORDING_",
+                   "MIN_", "MAX_")
 
 ACCEPTED = {
     "LIDAR_MODEL": f"a Seyond model: {model_list()}",
@@ -167,6 +189,8 @@ ACCEPTED = {
     "TIME_MODE": f"sensor, gps, ptp or ntp (default {DEFAULT_TIME_MODE})",
     "PUBLISH_SCAN": "0, false, no or off (the Seyond driver publishes no LaserScan)",
     "SEYOND_RUN_DIR": f"an absolute directory path (default {DEFAULT_RUN_DIR})",
+    "MIN_RANGE": f"a distance in metres >= 0, below MAX_RANGE (default {DEFAULT_MIN_RANGE})",
+    "MAX_RANGE": f"a distance in metres above MIN_RANGE (default {DEFAULT_MAX_RANGE})",
     "RECORDING_FILE": f"the absolute path of a classic pcap file under {RECORDINGS_DIR}",
     "RECORDING_FORMAT": "pcap (with RECORDING_FILE)",
     "RECORDING_LOOP": "1 (loop, the default) or 0 (play once), with RECORDING_FILE",
@@ -174,6 +198,8 @@ ACCEPTED = {
                         "RECORDING_FILE",
     "RECORDING_METADATA": f"the absolute path of the sensor's angle table under {RECORDINGS_DIR} "
                           "(sensor-tool get-hv-table), with RECORDING_FILE",
+    "RECORDING_STATE_FILE": f"the absolute path of a .json file directly under {STATE_DIR}, with "
+                            "RECORDING_FILE",
 }
 
 _PORT_RE = re.compile(r"[1-9][0-9]{0,4}")
@@ -185,6 +211,10 @@ _FRAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _TOPIC_RE = re.compile(r"/?[A-Za-z][A-Za-z0-9_]*(?:/[A-Za-z][A-Za-z0-9_]*)*")
 _RUN_DIR_RE = re.compile(r"/[A-Za-z0-9_./-]*")
 _RECORDING_RE = re.compile(re.escape(RECORDINGS_DIR) + r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
+_STATE_RE = re.compile(re.escape(STATE_DIR) + r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,122}\.json")
+# MIN_RANGE / MAX_RANGE: plain decimal metres, at most 999999.999, at most three decimals
+# (millimetres), so the value renders as the same decimal YAML float (never an exponent).
+_RANGE_RE = re.compile(r"-?(?:0|[1-9][0-9]{0,5})(?:\.[0-9]{1,3})?")
 
 
 @dataclass
@@ -196,6 +226,7 @@ class Recording:
     facts: dict = field(default_factory=dict)  # what the start-up check found in the file
     hv_table: str | None = None  # RECORDING_METADATA: the sensor's angle table (hv_table_file)
     hv_facts: dict = field(default_factory=dict)  # what the start-up check found in the table
+    state_file: str | None = None  # RECORDING_STATE_FILE: where the playback state is written
 
 
 @dataclass
@@ -212,6 +243,8 @@ class Settings:
     run_dir: str
     sources: dict[str, str] = field(default_factory=dict)
     recording: Recording | None = None
+    min_range: float = DEFAULT_MIN_RANGE
+    max_range: float = DEFAULT_MAX_RANGE
 
     @property
     def namespace(self) -> str:
@@ -284,6 +317,23 @@ def _bool(name: str, value: str, problems: list[str], default_text: str) -> bool
     problems.append(f"{name}={shown(value)} is not a boolean; accepted: {', '.join(TRUE_WORDS)} or "
                     f"{', '.join(FALSE_WORDS)}, in any case ({default_text})")
     return None
+
+
+def _range(name: str, value: str, problems: list[str], default: float) -> float | None:
+    """MIN_RANGE / MAX_RANGE: a finite distance in metres, >= 0."""
+    accepted = (f"accepted: a distance in metres >= 0 written as a decimal number, at most 999999.999 "
+                f"and three decimals, for example 0.4 or 2000.0 (default {default})")
+    if not _RANGE_RE.fullmatch(value):
+        problems.append(f"{name}={shown(value)} is not a distance in metres; {accepted}")
+        return None
+    metres = float(value)
+    if value.startswith("-"):
+        problems.append(f"{name}={shown(value)} is negative; {accepted}")
+        return None
+    if not math.isfinite(metres):  # cannot happen with _RANGE_RE; kept so the rule is explicit
+        problems.append(f"{name}={shown(value)} is not finite; {accepted}")
+        return None
+    return metres
 
 
 def parse(env: Mapping[str, str]) -> Settings:
@@ -454,6 +504,22 @@ def parse(env: Mapping[str, str]) -> Settings:
                             "accepted: unset or false. Run one container per Seyond sensor (each "
                             "with its own DATA_PORT)")
 
+    # MIN_RANGE / MAX_RANGE: the driver drops points nearer than min_range or farther than
+    # max_range (driver_lidar.cc). Live and recording alike.
+    min_range: float | None = DEFAULT_MIN_RANGE
+    max_range: float | None = DEFAULT_MAX_RANGE
+    value = get("MIN_RANGE")
+    if value:
+        min_range = _range("MIN_RANGE", value, problems, DEFAULT_MIN_RANGE)
+    value = get("MAX_RANGE")
+    if value:
+        max_range = _range("MAX_RANGE", value, problems, DEFAULT_MAX_RANGE)
+    if min_range is not None and max_range is not None and min_range >= max_range:
+        lo = shown(env["MIN_RANGE"]) if "MIN_RANGE" in env else f"{min_range} (the default)"
+        hi = shown(env["MAX_RANGE"]) if "MAX_RANGE" in env else f"{max_range} (the default)"
+        problems.append(f"MIN_RANGE {lo} is not below MAX_RANGE {hi}; accepted: MIN_RANGE < "
+                        "MAX_RANGE (otherwise the driver drops every point)")
+
     # RECORDING_FILE, RECORDING_FORMAT, RECORDING_LOOP: recording playback instead of a sensor.
     recording = None
     rec_file = get("RECORDING_FILE")
@@ -512,8 +578,19 @@ def parse(env: Mapping[str, str]) -> Settings:
         found, table_facts = inspect_hv_table(rec_table)
         problems += found
         table_facts = None if found else table_facts
+    # RECORDING_STATE_FILE: where the driver writes the playback state (the Hesai image's rule).
+    rec_state = get("RECORDING_STATE_FILE")
+    if rec_state and not recording_mode:
+        problems.append(f"RECORDING_STATE_FILE={shown(rec_state)} is set without RECORDING_FILE; "
+                        "accepted: unset, or together with RECORDING_FILE")
+    elif rec_state and not _STATE_RE.fullmatch(rec_state):
+        problems.append(f"RECORDING_STATE_FILE={shown(rec_state)} is not a state file path this image "
+                        f"writes; accepted: {STATE_DIR}<name>.json, the name of letters, digits, '_', "
+                        f"'.' and '-' (no directories), for example {STATE_DIR}dock_west.json")
+        rec_state = None
     if path_ok and fmt:
-        recording = Recording(file=rec_file, format=fmt, loop=loop, stamps=stamps)
+        recording = Recording(file=rec_file, format=fmt, loop=loop, stamps=stamps,
+                              state_file=rec_state or None)
         if data_port is not None:
             found, facts = inspect_recording(rec_file, data_port)
             problems += found
@@ -536,10 +613,11 @@ def parse(env: Mapping[str, str]) -> Settings:
     if problems:
         raise Refused(problems)
     assert model is not None and data_port is not None and (sensor is not None or recording)
+    assert min_range is not None and max_range is not None
     return Settings(model=model, sensor_ip=str(sensor) if sensor else None, sensor_id=sensor_id,
                     data_port=data_port, device_port=device_port, host_ip=host_ip,
                     frame_id=frame_id, topic=topic, time_mode=time_mode, run_dir=run_dir,
-                    sources=sources, recording=recording)
+                    sources=sources, recording=recording, min_range=min_range, max_range=max_range)
 
 
 # --------------------------------------------------------------------------------------------
@@ -837,7 +915,7 @@ LIDAR_PARAMS: list[tuple[str, object]] = [
     ("continue_live", True),  # fixed: false means one connection attempt, then a deaf node
     ("inno_pc_file", ""), ("pcap_file", ""), ("hv_table_file", ""), ("packet_rate", 10000),
     ("file_rewind", 0),
-    ("max_range", 2000.0), ("min_range", 0.1), ("coordinate_mode", 3),
+    ("max_range", ENV_SET), ("min_range", ENV_SET), ("coordinate_mode", 3),
     ("transform_enable", False), ("x", 0.0), ("y", 0.0), ("z", 0.0), ("pitch", 0.0), ("yaw", 0.0),
     ("roll", 0.0), ("transform_matrix", ""),
 ]
@@ -855,6 +933,9 @@ def lidar_parameters(s: Settings) -> list[tuple[str, object]]:
         # >= 0 selects UDP data (driver_lidar.cc); never TCP data. With a recording it is the
         # destination port the pcap reader keeps (pcap playback refuses udp_port < 0).
         "udp_port": s.data_port,
+        # MIN_RANGE / MAX_RANGE (defaults: the vendor config.yaml values 0.1 and 2000.0).
+        "max_range": s.max_range,
+        "min_range": s.min_range,
     }
     if s.recording:
         # pcap_file selects PcapInput (driver_lidar.cc setup_lidar): no LidarClientCommunication,
@@ -872,6 +953,10 @@ def lidar_parameters(s: Settings) -> list[tuple[str, object]]:
         # mode so a live render stays the vendor's keys: true = host-clock stamps with the recorded
         # spacing, re-anchored at each loop.
         params.append(("stamp_host_time", s.recording.stamps == "now"))
+        if s.recording.state_file:
+            # Metrolla key (driver_lidar.cc, recording_state.hpp): the driver writes the playback
+            # state there (playing/ended, loops_done). Rendered only when set.
+            params.append(("recording_state_file", s.recording.state_file))
     return params
 
 
@@ -897,6 +982,9 @@ def render(s: Settings) -> str:
     ]
     if s.host_ip:
         lines.append(f"# HOST_IP {s.host_ip}: checked against SENSOR_IP; the driver does not use it")
+    if s.sources.get("MIN_RANGE") == "env" or s.sources.get("MAX_RANGE") == "env":
+        lines.append(f"# MIN_RANGE {s.min_range}, MAX_RANGE {s.max_range}: points nearer or farther "
+                     "(metres) are dropped.")
     if s.recording:
         stamps = ("stamped with this host's clock, keeping the recorded spacing" if s.recording.stamps == "now"
                   else "stamped with the recorded time")
@@ -907,6 +995,9 @@ def render(s: Settings) -> str:
             lines.append(f"# RECORDING_METADATA {s.recording.hv_table}: the sensor's angle table "
                          f"({s.recording.hv_facts['model']}, type {s.recording.hv_facts['type']}) for its "
                          "compact data.")
+        if s.recording.state_file:
+            lines.append(f"# RECORDING_STATE_FILE {s.recording.state_file}: playback state (playing/"
+                         "ended, loops_done) written there.")
     lines.append("common:")
     for name, value in COMMON_PARAMS:
         lines.append(f"  {name}: {yaml_scalar(value)}")
@@ -934,9 +1025,11 @@ def describe(s: Settings) -> dict:
         "lidar": dict(lidar_parameters(s)),
         "time_mode": s.time_mode,
         "host_ip": s.host_ip,
+        "min_range": s.min_range,
+        "max_range": s.max_range,
         "recording": None if not s.recording else {
             "file": s.recording.file, "format": s.recording.format, "loop": s.recording.loop,
-            "stamps": s.recording.stamps, **s.recording.facts,
+            "stamps": s.recording.stamps, "state_file": s.recording.state_file, **s.recording.facts,
             "hv_table": None if not s.recording.hv_table else {
                 "file": s.recording.hv_table, **s.recording.hv_facts}},
         "argv": node_argv(s),
@@ -965,6 +1058,32 @@ def write_config(s: Settings, text: str) -> None:
     os.replace(tmp, s.config_path)
 
 
+def rfc3339(when: float) -> str:
+    """UTC, whole seconds: 2026-12-04T23:10:05Z (the driver writes the same form)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+
+
+def write_state(path: str, doc: dict) -> None:
+    """Write the playback state atomically: a temporary file in the same directory, then rename,
+    so a reader sees the old or the new file, never a part. The driver (C++) does the same."""
+    fs_path = STATE_FS_ROOT.rstrip("/") + "/" + path[len(STATE_DIR):]
+    directory = os.path.dirname(fs_path)
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(fs_path) + ".", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(doc) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, fs_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def exec_env(env: Mapping[str, str]) -> dict[str, str]:
     out = dict(env)
     out.setdefault("ROS_HOME", DEFAULT_ROS_HOME)
@@ -979,6 +1098,17 @@ def cmd_run(env: Mapping[str, str]) -> int:
         return refuse(exc.problems)
     text = render(s)
     child_env = exec_env(env)
+    if s.recording and s.recording.state_file:
+        # The first state, before the driver starts; the driver keeps started_at.
+        started = rfc3339(time.time())
+        try:
+            write_state(s.recording.state_file, {"state": "playing", "loops_done": 0,
+                                                 "started_at": started})
+        except OSError as exc:
+            return refuse([f"RECORDING_STATE_FILE={shown(s.recording.state_file)} cannot be written "
+                           f"({exc.strerror}) as uid {os.getuid()}; accepted: a writable directory "
+                           f"mounted at {STATE_DIR} (for example a tmpfs or a volume)"])
+        child_env[STARTED_AT_ENV] = started
     try:
         write_config(s, text)
         os.makedirs(child_env["ROS_LOG_DIR"], exist_ok=True)

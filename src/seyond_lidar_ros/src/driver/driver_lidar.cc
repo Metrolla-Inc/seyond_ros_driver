@@ -31,8 +31,11 @@ USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <assert.h>
 
+#include <cstdlib>
 #include <thread>
 #include <utility>
+
+#include "recording_state.hpp"
 
 #include "sdk_common/inno_lidar_api.h"
 #include "sdk_common/inno_lidar_other_api.h"
@@ -451,6 +454,10 @@ int32_t DriverLidar::pcap_playback_process() {
   param.pcap_param.status_port = param_.udp_port;
   param.pcap_param.play_rate = param_.packet_rate;
   param.pcap_param.rewind = param_.file_rewind;
+  // Metrolla: the playback state (RECORDING_STATE_FILE, recording_state.hpp). The contract wrote the
+  // first state ("playing", 0 loops) and passes its start time in METROLLA_RECORDING_STARTED_AT.
+  const char *started_at = std::getenv("METROLLA_RECORDING_STARTED_AT");
+  metrolla::RecordingState::Get().Configure(param_.recording_state_file, started_at ? started_at : "");
   lidar_handle_ = inno_lidar_open_ctx(param_.lidar_name.c_str(), &param);
   if (lidar_handle_ < 0) {
     inno_log_error("FATAL: Lidar %s invalid handle", param_.lidar_name.c_str());
@@ -636,6 +643,15 @@ void DriverLidar::lidar_message_callback(uint32_t from_remote, enum InnoMessageL
   if (from_remote) {
     remote = "REMOTE-";
   }
+  // Metrolla: the SDK's read stage sends READ_FILE_END after the last play of a file (file_rewind + 1
+  // plays; never with -1). The node stays up publishing nothing (nothing restarts the read stage):
+  // the playback state becomes "ended" (recording_state.hpp).
+  if (code == INNO_MESSAGE_CODE_READ_FILE_END && !from_remote && !param_.pcap_file.empty() &&
+      !metrolla::RecordingState::Get().Ended()) {
+    metrolla::RecordingState::Get().End();
+    inno_log_info("%s, recording ended (played %d time(s)); the node stays up and publishes nothing",
+                  param_.lidar_name.c_str(), param_.file_rewind + 1);
+  }
   if (level == INNO_MESSAGE_LEVEL_WARNING) {
     inno_log_warning("%s%s level=%d, code=%d, message=%s", remote, inno_log_header_g[level], level, code, msg);
   } else if (level < INNO_MESSAGE_LEVEL_WARNING) {
@@ -761,10 +777,16 @@ void DriverLidar::start_publish_thread() {
       if (!publish_thread_running_) {
         break;
       }
+      // Metrolla: from a pcap file, each cloud's start time goes to the playback state (a step back
+      // is a rewind) and the loop count is written at most once a second (recording_state.hpp).
+      const bool from_pcap = !param_.pcap_file.empty();
       while (!frame_data_queue_.empty()) {
         auto data = frame_data_queue_.front();
         frame_data_queue_.pop();
         lock.unlock();
+        if (from_pcap) {
+          metrolla::RecordingState::Get().OnFrame(data.timestamp / us_in_second_c);
+        }
         std::chrono::time_point<std::chrono::steady_clock> start_time = std::chrono::steady_clock::now();
         if (frame_publish_cb_) {
           frame_publish_cb_(*(data.cloud_ptr), data.timestamp);
@@ -776,6 +798,10 @@ void DriverLidar::start_publish_thread() {
                            param_.lidar_name.c_str(), elapsed_seconds.count());
         }
         lock.lock();
+      }
+      if (from_pcap) {
+        lock.unlock();  // the write may fsync: not under the queue's lock
+        metrolla::RecordingState::Get().Poll();
       }
     }
   });

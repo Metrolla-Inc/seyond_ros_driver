@@ -93,6 +93,8 @@ struct LidarConfig {
   int32_t file_rewind = 0;
   // Metrolla: stamp clouds with the host clock, keeping the recorded spacing (recording playback).
   bool stamp_host_time = false;
+  // Metrolla: where a pcap source writes its playback state (recording_state.hpp); "" = nowhere.
+  std::string recording_state_file = "";
 
   double max_range = 2000.0;  // unit: meter
   double min_range = 0.1;     // unit: meter

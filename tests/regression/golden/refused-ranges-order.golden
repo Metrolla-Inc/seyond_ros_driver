@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+seyond-driver: refusing to start: MIN_RANGE '50' is not below MAX_RANGE '10'; accepted: MIN_RANGE < MAX_RANGE (otherwise the driver drops every point)

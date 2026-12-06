@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+seyond-driver: refusing to start: RECORDING_STATE_FILE='/run/metrolla/recording-state/dock_west.json' is set without RECORDING_FILE; accepted: unset, or together with RECORDING_FILE
