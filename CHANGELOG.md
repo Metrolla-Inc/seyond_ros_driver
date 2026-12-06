@@ -50,13 +50,15 @@ playback state file. Each line names the tests that prove it.
   left, and a clean SIGTERM. Not run before the pull request (no Docker on the build machine): CI's `smoke` job.
 
 ### Changed
-- CI: the tag-only publish jobs (`build-and-push`, `build-and-push-deb`, `build-and-push-unified` and
-  both `r2-sync` jobs) run on `vars.METROLLA_RUNNER_RELEASE` (the NAS release runners), falling back
-  to hosted `ubuntu-24.04` when it is unset; pull-request builds stay hosted. The R2 sidecar gets a
-  per-run name and a free local port and is removed by an `always()` step; `free-disk-space` runs on
-  hosted runners only. Proved by `.github/workflows/docker-build-push.yml`,
-  `docker-deb-build-push.yml` and `docker-unified-build-push.yml` (actionlint clean); the publish path
-  itself first runs at the `v1.0.4-metrolla.4` tag.
+- CI: the amd64-only tag publish jobs (`build-and-push-deb`, `build-and-push-unified`) and both
+  `r2-sync` jobs run on `vars.METROLLA_RUNNER_RELEASE` (the NAS release runners), falling back to hosted
+  `ubuntu-24.04` when it is unset. The multi-arch `build-and-push` (arm64 under QEMU) is hard-coded to
+  hosted, so no runner variable can move QEMU onto the NAS. Pull-request builds stay hosted. The R2
+  sidecar gets a per-run name and a free local port and is removed by an `always()` step;
+  `free-disk-space` in the variable-driven publish jobs runs on hosted runners only. Proved by
+  `.github/workflows/docker-build-push.yml`, `docker-deb-build-push.yml` and
+  `docker-unified-build-push.yml` (actionlint clean); the publish path first runs at the
+  `v1.0.4-metrolla.4` tag.
 - The "is not a variable this image knows" refusals list `MIN_RANGE`, `MAX_RANGE` and
   `RECORDING_STATE_FILE` among the accepted names: the goldens `refused-typos-and-legacy-names` and
   `refused-recording-values` changed in that list only (`tests/regression/test_goldens.py`).
