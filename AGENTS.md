@@ -79,20 +79,32 @@ what it accepts.
 | `TIME_MODE` | no | `sensor`, `gps`, `ptp`, `ntp`; **`host` is refused**: the driver always stamps with the sensor's clock | `sensor` | the file header only |
 | `PUBLISH_SCAN` | no | false values only | — | the driver has no LaserScan |
 | `SEYOND_RUN_DIR` | no | an absolute path | `/tmp/seyond` | where `config.yaml` is written |
+| `MIN_RANGE` | no | metres: a decimal number >= 0, at most three decimals and 999999.999 (`0.4`, `2`, `2000.0`; not `nan`, `inf`, `1e3`, `+1`, `.4`, `0.4m`); below `MAX_RANGE` | `0.1` (vendor `config.yaml`) | `min_range` (points nearer are dropped); live and recording alike |
+| `MAX_RANGE` | no | the same form; above `MIN_RANGE` (either compared with the other's default when that is unset) | `2000.0` (vendor `config.yaml`) | `max_range` (points farther are dropped); live and recording alike |
 | `DUAL_LIDAR` | no | unset, empty or false | — | one container per sensor (each with its own `DATA_PORT`) |
 | `RECORDING_FILE` | no | an absolute path under `/var/lib/metrolla/recordings/` (letters, digits, `_ . - /`, no `.`/`..` components, at most 255 characters), a readable regular file there | unset = live sensor | `pcap_file` (recording playback, below) |
 | `RECORDING_FORMAT` | with `RECORDING_FILE` | `pcap` (any case); `pcapng` refused by name ("convert on the host: editcap -F pcap") | — | a check; refused without `RECORDING_FILE` |
 | `RECORDING_LOOP` | no | `1` or `0` | `1` | `file_rewind: -1` (loop for ever) or `0` (play once); refused without `RECORDING_FILE` |
 | `RECORDING_STAMPS` | no | `now` or `recorded` (any case) | `now` | `stamp_host_time: true` (host-clock stamps keeping the recorded spacing) or `false` (the packets' own time); refused without `RECORDING_FILE` |
 | `RECORDING_METADATA` | for compact data | the sensor's angle table (`sensor-tool get-hv-table`): `RECORDING_FILE`'s path rules, a file that passes the table check below; refused without `RECORDING_FILE` | unset | `hv_table_file` |
+| `RECORDING_STATE_FILE` | no | the Hesai image's rule: `/run/metrolla/recording-state/<name>.json`, the name 1-123 of letters, digits, `_ . -` (not starting with `.` or `-`), no directories; refused without `RECORDING_FILE` | unset = no state file | the Metrolla key `recording_state_file` (only when set): the playback state, below |
 
 - Fixed in every render: `continue_live: true` (gotcha 4), UDP data, no file source except
   `pcap_file` with `RECORDING_FILE`, `packet_rate: 10000` (1.0x), `packet_topic: iv_packets`
-  (relative); every other key is the vendor `config.yaml` value.
+  (relative); every other key is the vendor `config.yaml` value. `tests/unit/test_legacy_parity.py`
+  pins the ones Lane 4's 2.3.3 parity inventory calls "image-baked, equal today" (`reflectance_mode`,
+  `multiple_return`, `coordinate_mode`, `aggregate_num`, `enable_falcon_ring`, `packet_mode`,
+  `continue_live`, `log_level`) to `config.yaml` and `two-config.yaml`, in live and recording renders.
+- `MIN_RANGE` / `MAX_RANGE` (from v1.0.4-metrolla.4): the release's live path (metrolla-edge's legacy
+  `config.yaml.j2`) renders `min_range: 0.4`, the contract's default is the vendor's 0.1, so a host
+  that wants a recording to replay as live sets `MIN_RANGE=0.4` (and `MAX_RANGE=2000.0`). The driver
+  itself only logs (and keeps running) when `min_range >= max_range`, `max_range < 2.0` or
+  `min_range > 550` (`input_parameter_check`); the contract refuses the first, accepts the others.
 - Empty values refused; typos and other drivers' names refused with "did you mean" (`LIDAR_IPS` ->
   `SENSOR_IP`, `UDP_PORT` -> `DATA_PORT`, ...) for names starting `SEYOND_`, `LIDAR_`, `SENSOR_`,
   `DATA_`, `DEVICE_`, `HOST_`, `TIME_`, `FRAME_`, `POINTCLOUD_`, `POINT_`, `PUBLISH_`, `UDP_`,
-  `DUAL_`, `CONTINUE_`, `RECORDING_`. `METROLLA_*`, `ROS_*`, `RMW_*`, `FASTRTPS_*`, `HOME`, `TZ` pass through.
+  `DUAL_`, `CONTINUE_`, `RECORDING_`, `MIN_`, `MAX_` (`MIN_DISTANCE` -> `MIN_RANGE`,
+  `MAX_DISTANCE` -> `MAX_RANGE`, `RECORDING_STATE` -> `RECORDING_STATE_FILE`). `METROLLA_*`, `ROS_*`, `RMW_*`, `FASTRTPS_*`, `HOME`, `TZ` pass through.
 - Any uid (97000 in the product), read-only root with a tmpfs `/tmp` (else "cannot write"), host
   network and IPC, `cap_drop: [ALL]`, `no-new-privileges`; no privileges or `NET_ADMIN` needed. No
   health check is built in (it would change legacy containers); compose can use
@@ -106,10 +118,13 @@ what it accepts.
 Contract mode only. With `RECORDING_FILE` the driver replays a classic pcap recording of a Seyond's
 UDP stream instead of a sensor, publishing on the same topic, frame and namespace as live
 (`SENSOR_ID`, `FRAME_ID`, `POINTCLOUD_TOPIC` as above). Legacy mode ignores every `RECORDING_*`
-variable, as the released image does (`tests/legacy/cases/customer-b-retail-recording-vars.env`).
+variable, and `MIN_RANGE` / `MAX_RANGE`, as the released image does
+(`tests/legacy/cases/customer-b-retail-recording-vars.env`, `tests/regression/test_past_bugs.py` bug 4).
 
 ```yaml
-    volumes: [/var/lib/metrolla/recordings:/var/lib/metrolla/recordings:ro]
+    volumes:
+      - /var/lib/metrolla/recordings:/var/lib/metrolla/recordings:ro
+      - /run/metrolla/recording-state:/run/metrolla/recording-state   # writable, for the state file
     environment:
       METROLLA_DRIVER_CONTRACT: 1
       LIDAR_MODEL: seyond-robin-w
@@ -120,6 +135,9 @@ variable, as the released image does (`tests/legacy/cases/customer-b-retail-reco
       RECORDING_LOOP: 1                      # default; 0 = play once
       RECORDING_STAMPS: now                  # default; recorded = the packets' own time
       RECORDING_METADATA: /var/lib/metrolla/recordings/dock_west.hvtable   # compact data (every Robin-W)
+      RECORDING_STATE_FILE: /run/metrolla/recording-state/dock_west.json   # optional; playback state
+      MIN_RANGE: 0.4                         # as the live template renders it (default 0.1)
+      MAX_RANGE: 2000.0
 ```
 
 What the driver does (read from the source; the line numbers move, the tests pin the text):
@@ -140,7 +158,7 @@ What the driver does (read from the source; the line numbers move, the tests pin
 - Stamps (`RECORDING_STAMPS`, Lane 2, 2 Dec 2026: a demo unit judges a cloud by its stamp age, and
   tracking and TF dislike time going back). `now`, the default, renders the Metrolla key
   `stamp_host_time: true` (`driver_lidar.h`, `yaml_tools.hpp`, `ros2_driver_adapter.hpp`
-  `frameStampNs`; the only vendor-code change for playback). Each cloud's stamp is then the host
+  `frameStampNs`; with the playback state below, the vendor-code changes for playback). Each cloud's stamp is then the host
   clock with the recorded spacing: the offset (host - recorded) is set at the first cloud and
   again whenever the recorded time goes back (a loop) or jumps more than 1 s ahead, so stamps never
   go back in time. The per-point `timestamp` field keeps the recorded time. `recorded` renders
@@ -150,9 +168,37 @@ What the driver does (read from the source; the line numbers move, the tests pin
 - At a re-anchor the stamp is max(host clock, last stamp + 1 ms): a real recording's loop gave one
   stamp 0.7 ms back (its last cloud was stamped ahead of the host clock).
 - `file_rewind: -1` loops for ever; `0` plays the file once, then the node stays up and publishes
-  nothing (the read stage ends with "reach file end"; for Lane 1 to verify on the bench).
+  nothing: the read stage ends with "reach file end" (`INNO_MESSAGE_CODE_READ_FILE_END`) and
+  nothing restarts it (the start-retry thread only retries a failed `inno_lidar_start`). The driver
+  logs "recording ended (played 1 time(s)); the node stays up and publishes nothing". The smoke tier
+  checks the container is still running 10 s after the end.
 - The reader keeps only IPv4/UDP datagrams to `udp_port` (`driver_lidar.cc` sets data, status
   and message port all to `DATA_PORT`), one InnoDataPacket per datagram, IP fragments reassembled.
+
+**The playback state (`RECORDING_STATE_FILE`, from v1.0.4-metrolla.4).** The same file, keys and
+rules as the Hesai image (`HesaiLidar_ROS_2.0`, `src/manager/recording_state.hpp`), so the host reads
+one format for every vendor:
+
+```json
+{"state": "playing", "loops_done": 2, "started_at": "2026-12-04T23:10:05Z"}
+{"state": "ended", "loops_done": 1, "started_at": "2026-12-04T23:10:05Z", "ended_at": "2026-12-04T23:10:15Z"}
+```
+
+- `run` writes the first state (`playing`, `loops_done` 0, `started_at` = now, UTC, whole seconds)
+  before the driver starts and passes `started_at` in `METROLLA_RECORDING_STARTED_AT`; if it cannot
+  write (no writable directory mounted at `/run/metrolla/recording-state/`), it refuses to start with
+  one line naming `RECORDING_STATE_FILE`. `check` writes nothing.
+- The driver (`src/driver/recording_state.hpp`, used only for a pcap source) counts a loop when a
+  cloud's recorded start time is more than 1 ms earlier than the one before (the SDK has no rewind
+  callback; the `stamp_host_time` re-anchor uses the same rule) and writes `playing` with
+  `loops_done` from its publish thread, at most once a second. After the last play
+  (`RECORDING_LOOP=0`: one) the SDK's message callback gets `INNO_MESSAGE_CODE_READ_FILE_END`; the
+  driver writes `ended` with `loops_done` = plays (1) and `ended_at`, once. The message comes from the
+  read stage, so the last cloud or two may be published just after `ended` is written. With
+  `RECORDING_LOOP=1` it never ends.
+- Every write is atomic: a temporary file `.<name>.<pid>.tmp` in the same directory, fsync, mode
+  0644, rename. A failed write is logged once ("cannot write the recording state file") and playback
+  goes on.
 
 The start-up check (`inspect_recording` in `docker/seyond_env.py`, before the driver is started;
 also run by `check`, whose `--json` reports `recording`: file, format, loop and what the scan found).

@@ -43,11 +43,11 @@ def test_every_rendered_key_is_read_by_the_driver_with_that_type():
 
 
 def test_every_key_the_driver_reads_is_rendered():
-    """Live renders every key the driver reads except the Metrolla recording key, which the
-    recording render adds (tests/unit/test_recording.py)."""
+    """Live renders every key the driver reads except the Metrolla recording keys, which the
+    recording render adds (stamp_host_time always, recording_state_file with RECORDING_STATE_FILE)."""
     doc = yaml.safe_load(s.render(s.parse(BASE)))
     assert set(reads("common")) == set(doc["common"])
-    assert set(reads("lidar")) == set(doc["lidars"][0]["lidar"]) | {"stamp_host_time"}
+    assert set(reads("lidar")) == set(doc["lidars"][0]["lidar"]) | {"stamp_host_time", "recording_state_file"}
 
 
 def test_defaults_are_the_vendor_config_except_the_deliberate_ones():
@@ -135,12 +135,15 @@ def test_recording_render_keys_are_read_with_their_types(tmp_path, monkeypatch):
     (tmp_path / "a.pcap").write_bytes(
         (REPO / "tests" / "regression" / "recordings" / "robin-w.pcap").read_bytes())
     monkeypatch.setattr(s, "RECORDINGS_FS_ROOT", str(tmp_path) + "/")
-    env = dict(BASE, RECORDING_FILE=s.RECORDINGS_DIR + "a.pcap", RECORDING_FORMAT="pcap")
+    env = dict(BASE, RECORDING_FILE=s.RECORDINGS_DIR + "a.pcap", RECORDING_FORMAT="pcap",
+               RECORDING_STATE_FILE=s.STATE_DIR + "west.json", MIN_RANGE="0.4", MAX_RANGE="150")
     lidar = yaml.safe_load(s.render(s.parse(env)))["lidars"][0]["lidar"]
     known = reads("lidar")
     assert set(known) == set(lidar)
-    for key in ("pcap_file", "file_rewind", "packet_rate", "lidar_ip", "udp_port"):
+    for key in ("pcap_file", "file_rewind", "packet_rate", "lidar_ip", "udp_port", "recording_state_file",
+                "min_range", "max_range"):
         assert isinstance(lidar[key], known[key]) and not isinstance(lidar[key], bool), key
+    assert (lidar["min_range"], lidar["max_range"]) == (0.4, 150.0)
 
 
 def test_pcap_file_selects_pcap_playback_before_live():

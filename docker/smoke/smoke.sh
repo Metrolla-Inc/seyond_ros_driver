@@ -15,7 +15,10 @@
 #      (UDP/IPv4/Ethernet to port 8010) mounted at /var/lib/metrolla/recordings, the image run with
 #      RECORDING_FILE and no SENSOR_IP, same restrictions but --network none (nothing to contact);
 #      PointCloud2 checked on the live topic (host-time stamps across a loop; RECORDING_STAMPS=recorded
-#      gives the recorded times), no socket on the sensor's ports. A pcapng is refused. Then compact
+#      gives the recorded times), no socket on the sensor's ports. The playback state file
+#      (RECORDING_STATE_FILE, a writable directory at /run/metrolla/recording-state): "playing" with
+#      loops counted while it loops; with RECORDING_LOOP=0 "playing" then "ended" (one play), and the
+#      container is still running afterwards. A pcapng is refused. Then compact
 #      (sphere) data, as a real Robin-W sends, with its angle table (RECORDING_METADATA): clouds in the
 #      table's field of view and no "Compact Table failed" line; without the table it is refused.
 #   6. sensor-tool: in the image, run with the host's options; a usage error and set-dest
@@ -36,7 +39,7 @@ ok() { echo "ok: $*"; }
 # expect MESSAGE COMMAND...: ok when the command succeeds, a failure otherwise.
 expect() { local msg=$1; shift; if "$@"; then ok "$msg"; else fail "$msg"; fi; }
 cleanup() {
-    docker rm -f "$NAME" "$NAME-replay" "$NAME-replay2" "$NAME-compact" >/dev/null 2>&1 || true
+    docker rm -f "$NAME" "$NAME-replay" "$NAME-replay2" "$NAME-once" "$NAME-compact" >/dev/null 2>&1 || true
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -183,13 +186,27 @@ mkdir -m 0755 "$WORK/rec"
 python3 "$HERE/fake_seyond.py" "$WORK/rec/robin-w.pcap" --format pcap --port 8010 --frames 100
 python3 "$HERE/fake_seyond.py" "$WORK/rec/robin-w.pcapng" --format pcapng --port 8010 --frames 2
 chmod 0644 "$WORK/rec/robin-w.pcap" "$WORK/rec/robin-w.pcapng"
+# The playback state directory: the product mounts a writable directory there (the root is read-only).
+mkdir "$WORK/state"
+chmod 0777 "$WORK/state"
+STATE_MOUNT=(-v "$WORK/state:/run/metrolla/recording-state")
+# state_field FILE KEY: one key of a state file ("" when the file is missing or not JSON).
+state_field() {
+    python3 -c 'import json, sys
+try:
+    print(json.load(open(sys.argv[1]))[sys.argv[2]])
+except Exception:
+    print("")' "$1" "$2"
+}
+has_times() { [[ -n "$(state_field "$1" started_at)" && -n "$(state_field "$1" ended_at)" ]]; }
 # The product's restrictions, but no network at all: the driver must not need a sensor.
 NONET=(--network none --ipc host --user 97000:97000 --read-only --tmpfs /tmp --cap-drop ALL
        --security-opt no-new-privileges:true -e ROS_LOCALHOST_ONLY=1 -e ROS_HOME=/tmp/ros
        -e ROS_LOG_DIR=/tmp/ros/log -v "$WORK/rec:/var/lib/metrolla/recordings:ro")
 REPLAY_ENV=(-e METROLLA_DRIVER_CONTRACT=1 -e LIDAR_MODEL=robin-w -e SENSOR_ID=west -e FRAME_ID=seyond_west
             -e RECORDING_FILE=/var/lib/metrolla/recordings/robin-w.pcap -e RECORDING_FORMAT=pcap)
-docker run -d --name "$NAME-replay" "${NONET[@]}" "${REPLAY_ENV[@]}" "$IMAGE" > /dev/null
+LOOP_STATE=(-e RECORDING_STATE_FILE=/run/metrolla/recording-state/loop.json)
+docker run -d --name "$NAME-replay" "${NONET[@]}" "${STATE_MOUNT[@]}" "${REPLAY_ENV[@]}" "${LOOP_STATE[@]}" "$IMAGE" > /dev/null
 set +e
 # The observer joins the driver's network namespace (loopback only).
 docker run --rm --network "container:$NAME-replay" --ipc host --user 97000:97000 --read-only --tmpfs /tmp \
@@ -201,6 +218,12 @@ code=$?
 set -e
 cat "$WORK/check.json"
 expect "150 PointCloud2 on /west/iv_points from the recording, --network none, host-time stamps that never go back across a loop (exit $code)" test "$code" = 0
+# 150 clouds of a 100-frame file: at least one loop, written within a second of it.
+sleep 2
+cat "$WORK/state/loop.json" || true
+expect "RECORDING_LOOP=1: the state file says playing" test "$(state_field "$WORK/state/loop.json" state)" = playing
+expect "RECORDING_LOOP=1: loops counted ($(state_field "$WORK/state/loop.json" loops_done) >= 1)" \
+    test "$(state_field "$WORK/state/loop.json" loops_done)" -ge 1 2>/dev/null
 # RECORDING_STAMPS=recorded: the packets' own time, as the vendor driver stamps them.
 docker run -d --name "$NAME-replay2" "${NONET[@]}" "${REPLAY_ENV[@]}" -e RECORDING_STAMPS=recorded "$IMAGE" > /dev/null
 set +e
@@ -216,8 +239,8 @@ expect "RECORDING_STAMPS=recorded: 3 clouds stamped with the synthetic frame tim
 docker rm -f "$NAME-replay2" > /dev/null
 comm=$(docker exec "$NAME-replay" cat /proc/1/comm)
 expect "PID 1 is the driver ($comm)" test "$comm" = seyond_node
-docker run --rm -v "$WORK/rec:/var/lib/metrolla/recordings:ro" "${REPLAY_ENV[@]}" "$IMAGE" check | sed '$d' \
-    > "$WORK/replay-expected.yaml"
+docker run --rm -v "$WORK/rec:/var/lib/metrolla/recordings:ro" "${REPLAY_ENV[@]}" "${LOOP_STATE[@]}" "$IMAGE" check \
+    | sed '$d' > "$WORK/replay-expected.yaml"
 docker exec "$NAME-replay" cat /tmp/seyond/config.yaml > "$WORK/replay-actual.yaml"
 expect "/tmp/seyond/config.yaml in the container equals check's render" \
     diff -u "$WORK/replay-expected.yaml" "$WORK/replay-actual.yaml"
@@ -237,6 +260,39 @@ docker stop -t 10 "$NAME-replay" > /dev/null
 code=$(docker inspect -f '{{.State.ExitCode}}' "$NAME-replay")
 expect "recording playback stopped by SIGTERM, not SIGKILL (exit $code)" test "$code" != 137
 docker rm -f "$NAME-replay" > /dev/null
+
+# RECORDING_LOOP=0: one play of the 100-frame file (10 s), then "ended", and the container stays up.
+docker run -d --name "$NAME-once" "${NONET[@]}" "${STATE_MOUNT[@]}" "${REPLAY_ENV[@]}" -e RECORDING_LOOP=0 \
+    -e RECORDING_STATE_FILE=/run/metrolla/recording-state/once.json "$IMAGE" > /dev/null
+for _ in $(seq 1 20); do
+    [[ -s "$WORK/state/once.json" ]] && break
+    sleep 0.5
+done
+cat "$WORK/state/once.json" || true
+expect "RECORDING_LOOP=0: the state file says playing at the start" \
+    test "$(state_field "$WORK/state/once.json" state)" = playing
+expect "RECORDING_LOOP=0: no loop done at the start" test "$(state_field "$WORK/state/once.json" loops_done)" = 0
+for _ in $(seq 1 60); do
+    [[ "$(state_field "$WORK/state/once.json" state)" == ended ]] && break
+    sleep 1
+done
+cat "$WORK/state/once.json" || true
+expect "RECORDING_LOOP=0: the state file says ended after the play" \
+    test "$(state_field "$WORK/state/once.json" state)" = ended
+expect "RECORDING_LOOP=0: one play counted" test "$(state_field "$WORK/state/once.json" loops_done)" = 1
+expect "RECORDING_LOOP=0: started_at and ended_at are written" has_times "$WORK/state/once.json"
+sleep 10
+expect "RECORDING_LOOP=0: the container is still running 10 s after the end" \
+    test "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' "$NAME-once")" = "true 0"
+expect "RECORDING_LOOP=0: still ended" test "$(state_field "$WORK/state/once.json" state)" = ended
+docker logs "$NAME-once" > "$WORK/once.log" 2>&1
+expect "RECORDING_LOOP=0: the driver logged the end" grep -q "recording ended (played 1 time(s))" "$WORK/once.log"
+expect "RECORDING_LOOP=0: no temporary file left in the state directory" \
+    test "$(find "$WORK/state" -name '.*.tmp' | wc -l)" = 0
+docker stop -t 10 "$NAME-once" > /dev/null
+code=$(docker inspect -f '{{.State.ExitCode}}' "$NAME-once")
+expect "RECORDING_LOOP=0: stopped by SIGTERM, not SIGKILL (exit $code)" test "$code" != 137
+docker rm -f "$NAME-once" > /dev/null
 set +e
 docker run --rm "${NONET[@]}" -e METROLLA_DRIVER_CONTRACT=1 -e LIDAR_MODEL=robin-w \
     -e RECORDING_FILE=/var/lib/metrolla/recordings/robin-w.pcapng -e RECORDING_FORMAT=pcap "$IMAGE" \
@@ -314,6 +370,7 @@ expect "sensor-tool: set-dest is unsupported, exit 3, nothing contacted" \
 if [[ $FAILED != 0 ]]; then
     echo "== contract driver log"; cat "$WORK/driver.log"
     if [[ -f "$WORK/replay.log" ]]; then echo "== recording playback log"; cat "$WORK/replay.log"; fi
+    if [[ -f "$WORK/once.log" ]]; then echo "== single play log"; cat "$WORK/once.log"; fi
     if [[ -f "$WORK/compact.log" ]]; then echo "== compact playback log"; head -200 "$WORK/compact.log"; fi
     echo "SMOKE FAILED"
     exit 1

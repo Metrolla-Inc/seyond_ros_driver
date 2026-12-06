@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -388,7 +389,7 @@ def test_check_json_reports_recording_mode(recordings, capsys):
     assert s.main(["check", "--json"], dict(REC, RECORDING_LOOP="0")) == 0
     j = json.loads(capsys.readouterr().out)
     assert j["recording"] == {"file": DIR + "a.pcap", "format": "pcap", "loop": False, "stamps": "now",
-                              "linktype": "1 (EN10MB)", "timestamps": "microsecond",
+                              "state_file": None, "linktype": "1 (EN10MB)", "timestamps": "microsecond",
                               "scanned_packets": 3, "scanned_whole_file": True,
                               "udp_packets_to_data_port": 3, "data_type": None, "packet_types": {},
                               "hv_table": None}
@@ -468,3 +469,156 @@ def test_recording_stamps_without_a_file_is_refused():
 
 def test_a_live_render_has_no_stamp_key():
     assert "stamp_host_time" not in s.render(s.parse(LIVE))
+
+
+# ── RECORDING_STATE_FILE (v1.0.4-metrolla.4): the Hesai image's rule, keys and atomic write ──────
+
+STATE = s.STATE_DIR
+
+
+@pytest.fixture
+def state_dir(monkeypatch, tmp_path):
+    directory = tmp_path / "state"
+    directory.mkdir()
+    monkeypatch.setattr(s, "STATE_FS_ROOT", str(directory) + "/")
+    return directory
+
+
+def test_state_file_rule_is_the_hesai_images():
+    """The host renders one rule for every vendor: the same directory, name rule and start-time
+    variable as HesaiLidar_ROS_2.0 docker/hesai_env.py (STATE_DIR, _STATE_RE, STARTED_AT_ENV at da2a17c)."""
+    assert s.STATE_DIR == "/run/metrolla/recording-state/"
+    assert s._STATE_RE.pattern == re.escape("/run/metrolla/recording-state/") + r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,122}\.json"
+    assert s.STARTED_AT_ENV == "METROLLA_RECORDING_STARTED_AT"
+
+
+def test_state_file_accepted_and_rendered(recordings):
+    put(recordings, GOOD)
+    st = s.parse(dict(REC, RECORDING_STATE_FILE=STATE + "west.json"))
+    assert st.recording.state_file == STATE + "west.json"
+    text = s.render(st)
+    assert yaml.safe_load(text)["lidars"][0]["lidar"]["recording_state_file"] == STATE + "west.json"
+    assert f"# RECORDING_STATE_FILE {STATE}west.json: playback state (playing/ended, loops_done)" in text
+    # Unset: no key, no header line (the recording goldens are unchanged).
+    plain = s.render(s.parse(REC))
+    assert "recording_state_file" not in plain and "RECORDING_STATE_FILE" not in plain
+    assert s.parse(REC).recording.state_file is None
+    # The node's argv is unchanged: the key is in the rendered file.
+    assert s.node_argv(st) == s.node_argv(s.parse(REC))
+
+
+def test_state_file_refused_without_a_recording():
+    with pytest.raises(s.Refused) as e:
+        s.parse(dict(LIVE, RECORDING_STATE_FILE=STATE + "west.json"))
+    (problem,) = e.value.problems
+    assert problem.startswith("RECORDING_STATE_FILE=") and "without RECORDING_FILE" in problem
+
+
+@pytest.mark.parametrize("value", [
+    "west.json", "/run/metrolla/recording-state/west", "/run/metrolla/recording-state/west.txt",
+    "/run/metrolla/recording-state/.json", "/run/metrolla/recording-state/../west.json",
+    "/run/metrolla/recording-state/a/west.json", "/run/metrolla/west.json", "/tmp/west.json",
+    "/run/metrolla/recording-state/.hidden.json", "/run/metrolla/recording-state/a b.json",
+    "/run/metrolla/recording-state/" + "a" * 130 + ".json",
+])
+def test_state_file_path_rules(recordings, value):
+    put(recordings, GOOD)
+    with pytest.raises(s.Refused) as e:
+        s.parse(dict(REC, RECORDING_STATE_FILE=value))
+    assert any(p.startswith("RECORDING_STATE_FILE=") and "is not a state file path" in p for p in e.value.problems)
+
+
+def test_state_file_names_at_the_limit_are_accepted(recordings):
+    put(recordings, GOOD)
+    for name in ("a" * 123 + ".json", "dock_west.2.json", "x-y.json", "9.json"):
+        assert s.parse(dict(REC, RECORDING_STATE_FILE=STATE + name)).recording.state_file == STATE + name
+
+
+def test_state_file_empty_refused(recordings):
+    put(recordings, GOOD)
+    with pytest.raises(s.Refused) as e:
+        s.parse(dict(REC, RECORDING_STATE_FILE=""))
+    assert any(p.startswith("RECORDING_STATE_FILE is set but empty") for p in e.value.problems)
+
+
+def test_write_state_is_atomic(state_dir, monkeypatch):
+    s.write_state(STATE + "west.json", {"state": "playing", "loops_done": 0, "started_at": "x"})
+    assert json.loads((state_dir / "west.json").read_text())["state"] == "playing"
+    assert oct((state_dir / "west.json").stat().st_mode & 0o777) == "0o644"
+    # The new content goes to a temporary file in the same directory, then one rename.
+    renames = []
+    real = os.replace
+    monkeypatch.setattr(s.os, "replace", lambda a, b: (renames.append((a, b)), real(a, b)))
+    s.write_state(STATE + "west.json", {"state": "ended", "loops_done": 1})
+    ((src, dst),) = renames
+    assert os.path.dirname(src) == str(state_dir) and dst == str(state_dir / "west.json")
+    assert json.loads((state_dir / "west.json").read_text()) == {"state": "ended", "loops_done": 1}
+    assert sorted(p.name for p in state_dir.iterdir()) == ["west.json"]
+
+
+def test_write_state_failure_leaves_the_old_file_and_no_temporary(state_dir, monkeypatch):
+    s.write_state(STATE + "west.json", {"state": "playing"})
+
+    def boom(a, b):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(s.os, "replace", boom)
+    with pytest.raises(OSError):
+        s.write_state(STATE + "west.json", {"state": "ended"})
+    assert json.loads((state_dir / "west.json").read_text()) == {"state": "playing"}
+    assert sorted(p.name for p in state_dir.iterdir()) == ["west.json"]
+
+
+def test_run_writes_the_first_state_and_tells_the_driver(recordings, state_dir, monkeypatch, tmp_path):
+    put(recordings, GOOD)
+    calls = []
+    monkeypatch.setattr(s.os, "execve", lambda path, argv, envp: calls.append((argv, envp)))
+    monkeypatch.setattr(s.time, "time", lambda: 1796425805.7)
+    s.main(["run"], dict(REC, RECORDING_STATE_FILE=STATE + "west.json", SEYOND_RUN_DIR=str(tmp_path / "run"),
+                         ROS_HOME=str(tmp_path)))
+    ((argv, envp),) = calls
+    doc = json.loads((state_dir / "west.json").read_text())
+    assert doc == {"state": "playing", "loops_done": 0, "started_at": "2026-12-04T23:10:05Z"}
+    assert envp[s.STARTED_AT_ENV] == "2026-12-04T23:10:05Z"
+    text = (tmp_path / "run" / "config.yaml").read_text()
+    assert f'recording_state_file: "{STATE}west.json"' in text
+
+
+def test_run_without_a_state_file_writes_none(recordings, state_dir, monkeypatch, tmp_path):
+    put(recordings, GOOD)
+    calls = []
+    monkeypatch.setattr(s.os, "execve", lambda path, argv, envp: calls.append(envp))
+    s.main(["run"], dict(REC, SEYOND_RUN_DIR=str(tmp_path / "run"), ROS_HOME=str(tmp_path)))
+    (envp,) = calls
+    assert s.STARTED_AT_ENV not in envp and list(state_dir.iterdir()) == []
+
+
+def test_run_refuses_an_unwritable_state_directory(recordings, monkeypatch, tmp_path, capsys):
+    put(recordings, GOOD)
+    monkeypatch.setattr(s, "STATE_FS_ROOT", str(tmp_path / "absent") + "/")
+    calls = []
+    monkeypatch.setattr(s.os, "execve", lambda path, argv, envp: calls.append(argv))
+    assert s.main(["run"], dict(REC, RECORDING_STATE_FILE=STATE + "west.json",
+                                SEYOND_RUN_DIR=str(tmp_path / "run"))) == 1
+    assert calls == []
+    (line,) = capsys.readouterr().err.splitlines()
+    assert "RECORDING_STATE_FILE='/run/metrolla/recording-state/west.json' cannot be written" in line
+    assert "a writable directory mounted at /run/metrolla/recording-state/" in line
+
+
+def test_check_writes_no_state(recordings, state_dir, capsys):
+    put(recordings, GOOD)
+    assert s.main(["check", "--json"], dict(REC, RECORDING_STATE_FILE=STATE + "west.json")) == 0
+    j = json.loads(capsys.readouterr().out)
+    assert j["recording"]["state_file"] == STATE + "west.json"
+    assert j["sources"]["RECORDING_STATE_FILE"] == "env"
+    assert list(state_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("name,hint", [("RECORDING_STATE", "RECORDING_STATE_FILE"),
+                                       ("RECORDING_STATEFILE", "RECORDING_STATE_FILE")])
+def test_state_file_typos(recordings, name, hint):
+    put(recordings, GOOD)
+    with pytest.raises(s.Refused) as e:
+        s.parse(dict(REC, **{name: STATE + "west.json"}))
+    assert any(p.startswith(f"{name} is not a variable this image knows (did you mean {hint}?)")
+               for p in e.value.problems)

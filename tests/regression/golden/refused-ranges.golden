@@ -1,0 +1,6 @@
+exit 1
+--- stdout
+--- stderr
+seyond-driver: refusing to start: MIN_RANGE='-0.4' is negative; accepted: a distance in metres >= 0 written as a decimal number, at most 999999.999 and three decimals, for example 0.4 or 2000.0 (default 0.1)
+seyond-driver: refusing to start: MAX_RANGE='nan' is not a distance in metres; accepted: a distance in metres >= 0 written as a decimal number, at most 999999.999 and three decimals, for example 0.4 or 2000.0 (default 2000.0)
+seyond-driver: refusing to start: MAX_RANGES is not a variable this image knows (did you mean MAX_RANGE?); accepted: LIDAR_MODEL, SENSOR_IP, SENSOR_ID, DATA_PORT, DEVICE_PORT, HOST_IP, FRAME_ID, POINTCLOUD_TOPIC, TIME_MODE, PUBLISH_SCAN, SEYOND_RUN_DIR, MIN_RANGE, MAX_RANGE, RECORDING_FILE, RECORDING_FORMAT, RECORDING_LOOP, RECORDING_STAMPS, RECORDING_METADATA, RECORDING_STATE_FILE, DUAL_LIDAR

@@ -1,6 +1,69 @@
 # CHANGELOG 
 
-## [Unreleased] (next tag: v1.0.4-metrolla.3)
+## [Unreleased] (next tag: v1.0.4-metrolla.4)
+
+Recording parity for the 2.3.3 pcap release (a recording replays exactly as live does) and the
+playback state file. Each line names the tests that prove it.
+
+### Added
+- Contract mode: `MIN_RANGE` and `MAX_RANGE` (metres, live and recording alike) render the driver's
+  `min_range` / `max_range`. Accepted: a decimal number >= 0 with at most three decimals, at most
+  999999.999, and `MIN_RANGE` < `MAX_RANGE` (against the other's default when one is unset); `nan`,
+  `inf`, exponents, signs, units, negative values and empty values are refused with one line each.
+  Unset, the render is unchanged (0.1 and 2000.0, the vendor `config.yaml` values; no new header line).
+  `check --json` reports `min_range`, `max_range` and their `sources`; both are in the accepted list,
+  and `MIN_`/`MAX_` join the strict "did you mean" prefixes (`MIN_DISTANCE` -> `MIN_RANGE`,
+  `MAX_DISTANCE` -> `MAX_RANGE`). Legacy mode ignores them. Proved by `tests/unit/test_ranges.py`
+  (every value, refusal, the render, `check --json`, the prefixes), `tests/regression/test_goldens.py`
+  (`robin-w-ranges`, `recording-parity-state-file`, `refused-ranges`, `refused-ranges-order`; every
+  earlier render golden unchanged) and `tests/regression/test_past_bugs.py::test_bug6_a_recording_renders_live_ranges`
+  and `::test_bug4_legacy_mode_ignores_recording_variables`.
+- Contract mode: `RECORDING_STATE_FILE`, the Hesai image's rule: the absolute path of a `.json`
+  file directly under `/run/metrolla/recording-state/` (a writable directory the host mounts), refused
+  without `RECORDING_FILE`. `run` writes the first state (`{"state": "playing", "loops_done": 0,
+  "started_at": ...}`) atomically before the driver starts, and refuses to start when it cannot. The
+  driver then writes `"playing"` with `loops_done` after each loop (at most once a second) and,
+  after the last play of `RECORDING_LOOP=0`, `"ended"` with `loops_done` 1 and `ended_at`; the
+  node stays up publishing nothing. Rendered as the Metrolla key `recording_state_file` (only when
+  set); `check --json` reports `recording.state_file`. Proved by `tests/unit/test_recording.py`
+  (`test_state_file_*`, `test_write_state_*`, `test_run_writes_the_first_state_and_tells_the_driver`,
+  `test_run_refuses_an_unwritable_state_directory`, `test_check_writes_no_state`),
+  `tests/unit/test_recording_state.py` (the C++ writer compiled and driven: keys, loop count, rate
+  limit, a single play, "ended" once, atomic 0644, an unwritable directory), the goldens
+  `recording-parity-state-file`, `refused-recording-state-file` and
+  `refused-recording-state-file-live`, and the smoke tier (below).
+- Driver (`src/driver/recording_state.hpp`, new; `driver_lidar.cc`, `driver_lidar.h`,
+  `yaml_tools.hpp`): the end of the last play is the SDK's `INNO_MESSAGE_CODE_READ_FILE_END` message
+  (`stage_client_read.cpp`, after `PcapInput::read_data` returns -3), a loop is a cloud whose recorded
+  start time goes back. Only a pcap source uses it. Proved by
+  `tests/unit/test_recording_state.py::test_the_sdk_signals_the_end_of_the_last_play_with_read_file_end`
+  and `::test_the_driver_calls_it_only_for_a_pcap_source`, and
+  `tests/unit/test_vendor_contract.py::test_recording_render_keys_are_read_with_their_types`.
+- A test pinning the contract defaults the parity inventory marks "image-baked, equal today"
+  (`reflectance_mode`, `multiple_return`, `coordinate_mode`, `aggregate_num`, `enable_falcon_ring`,
+  `packet_mode`, `continue_live`, `log_level`) to the legacy `config.yaml` and `two-config.yaml`, in a
+  live and a recording render: `tests/unit/test_legacy_parity.py`. All equal; nothing changed.
+- Smoke tier (`docker/smoke/smoke.sh`, section 5): the looping replay writes a state file ("playing",
+  `loops_done` >= 1 after 150 clouds of a 100-frame file); a new `RECORDING_LOOP=0` run checks
+  "playing" (0 loops) at the start, "ended" with one play, `started_at` and `ended_at`, the container
+  still running (no restart) 10 s later, the driver's "recording ended" line, no temporary file
+  left, and a clean SIGTERM. Not run before the pull request (no Docker on the build machine): CI's `smoke` job.
+
+### Changed
+- CI: the amd64-only tag publish jobs (`build-and-push-deb`, `build-and-push-unified`) and both
+  `r2-sync` jobs run on `vars.METROLLA_RUNNER_RELEASE` (the NAS release runners), falling back to hosted
+  `ubuntu-24.04` when it is unset. The multi-arch `build-and-push` (arm64 under QEMU) is hard-coded to
+  hosted, so no runner variable can move QEMU onto the NAS. Pull-request builds stay hosted. The R2
+  sidecar gets a per-run name and a free local port and is removed by an `always()` step;
+  `free-disk-space` in the variable-driven publish jobs runs on hosted runners only. Proved by
+  `.github/workflows/docker-build-push.yml`, `docker-deb-build-push.yml` and
+  `docker-unified-build-push.yml` (actionlint clean); the publish path first runs at the
+  `v1.0.4-metrolla.4` tag.
+- The "is not a variable this image knows" refusals list `MIN_RANGE`, `MAX_RANGE` and
+  `RECORDING_STATE_FILE` among the accepted names: the goldens `refused-typos-and-legacy-names` and
+  `refused-recording-values` changed in that list only (`tests/regression/test_goldens.py`).
+
+## [v1.0.4-metrolla.3] (2026-12-03)
 
 ### Added
 - Contract mode: recording playback from a classic pcap file. `RECORDING_FILE` (a file under

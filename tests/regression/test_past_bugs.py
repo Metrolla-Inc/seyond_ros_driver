@@ -13,6 +13,10 @@ legacy ones, tested by tests/test_*.py).
 5. The SDK's pcap reader (PcapInput) misreads what it cannot read in silence, and retries a file it
    cannot open at once and for ever (a busy, deaf node): the contract checks the file first and
    never starts the driver on a missing, unreadable, pcapng, big-endian or wrong-port recording.
+6. A recording did not replay as live did (Lane 4's 2.3.3 parity inventory): the release's live path
+   (metrolla-edge's legacy config.yaml.j2) drops points nearer than 0.4 m, the contract always
+   rendered min_range 0.1. MIN_RANGE / MAX_RANGE render the same keys, live and recording alike, and
+   legacy mode ignores them (as it ignores RECORDING_STATE_FILE).
 """
 
 from __future__ import annotations
@@ -62,6 +66,9 @@ def test_bug1_recordings_also_render_udp_and_continue_live(monkeypatch):
     {"RECORDING_FILE": "/var/lib/metrolla/recordings/robin-w.pcap", "RECORDING_FORMAT": "pcap"},
     {"RECORDING_FILE": "/var/lib/metrolla/recordings/robin-w.pcapng", "RECORDING_FORMAT": "pcapng",
      "RECORDING_LOOP": "yes", "RECORDING_METADATA": "x"},
+    {"MIN_RANGE": "0.4", "MAX_RANGE": "2000.0",
+     "RECORDING_STATE_FILE": "/run/metrolla/recording-state/dock_west.json"},
+    {"MIN_RANGE": "-1", "MAX_RANGE": "nan", "RECORDING_STATE_FILE": "/tmp/x"},
 ])
 @pytest.mark.parametrize("switch", [None, "0", ""])
 def test_bug4_legacy_mode_ignores_recording_variables(extra, switch):
@@ -130,3 +137,16 @@ def test_images_without_the_contract_refuse_the_switch(tmp_path):
     record = run(script, dict(BASE), [])
     assert record["exit"] == 1 and record["exec"] is None
     assert record["stderr"].startswith("seyond-driver: refusing to start: METROLLA_DRIVER_CONTRACT=1 is set")
+
+
+@pytest.mark.parametrize("ranges", [{"MIN_RANGE": "0.4", "MAX_RANGE": "2000.0"}, {"MIN_RANGE": "1.5"},
+                                    {"MAX_RANGE": "120"}])
+def test_bug6_a_recording_renders_live_ranges(monkeypatch, ranges):
+    monkeypatch.setattr(s, "RECORDINGS_FS_ROOT", str(RECORDINGS) + "/")
+    live = yaml.safe_load(s.render(s.parse(dict(BASE, **ranges))))["lidars"][0]["lidar"]
+    env = dict(BASE, RECORDING_FILE=s.RECORDINGS_DIR + "robin-w.pcap", RECORDING_FORMAT="pcap", **ranges)
+    recording = yaml.safe_load(s.render(s.parse(env)))["lidars"][0]["lidar"]
+    for key in ("min_range", "max_range"):
+        assert recording[key] == live[key]
+    for name, value in ranges.items():
+        assert live[name.lower()] == float(value)

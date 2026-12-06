@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+seyond-driver: refusing to start: RECORDING_STATE_FILE='/tmp/dock_west.json' is not a state file path this image writes; accepted: /run/metrolla/recording-state/<name>.json, the name of letters, digits, '_', '.' and '-' (no directories), for example /run/metrolla/recording-state/dock_west.json
