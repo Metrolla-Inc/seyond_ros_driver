@@ -106,7 +106,7 @@ what it accepts.
 Contract mode only. With `RECORDING_FILE` the driver replays a classic pcap recording of a Seyond's
 UDP stream instead of a sensor, publishing on the same topic, frame and namespace as live
 (`SENSOR_ID`, `FRAME_ID`, `POINTCLOUD_TOPIC` as above). Legacy mode ignores every `RECORDING_*`
-variable, as the released image does (`tests/legacy/cases/resort-retail-recording-vars.env`).
+variable, as the released image does (`tests/legacy/cases/customer-b-retail-recording-vars.env`).
 
 ```yaml
     volumes: [/var/lib/metrolla/recordings:/var/lib/metrolla/recordings:ro]
