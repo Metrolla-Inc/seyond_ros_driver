@@ -9,7 +9,7 @@ legacy ones, tested by tests/test_*.py).
    its ROS parameter, and the contract passes the file it wrote.
 4. Legacy mode must not change (the fleets): with the switch unset, RECORDING_* are ignored exactly
    as the released image ignores them (passed through to the command, unused), whatever their
-   value; tests/legacy/cases/resort-retail-recording-vars.env holds the released entrypoint's record.
+   value; tests/legacy/cases/customer-b-retail-recording-vars.env holds the released entrypoint's record.
 5. The SDK's pcap reader (PcapInput) misreads what it cannot read in silence, and retries a file it
    cannot open at once and for ever (a busy, deaf node): the contract checks the file first and
    never starts the driver on a missing, unreadable, pcapng, big-endian or wrong-port recording.
