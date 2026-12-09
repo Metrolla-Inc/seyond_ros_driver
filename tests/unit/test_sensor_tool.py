@@ -69,7 +69,7 @@ def quick(monkeypatch):
 
 def run(fake, *argv, expect=None, stopped=True, verify="3"):
     """One tool run against `fake`: (answer, exit status). The answer is checked as hostd checks it."""
-    sensor_tool.PORTS.update(command=fake.command_port, http=fake.http_port)
+    sensor_tool.PORTS.update(command=fake.command_port, http=fake.http_port, rest=free_ports()[0])  # no REST port: like a Robin-W
     words = [str(word) for word in argv] + ["--model", "robin-w", "--timeout", "1"]
     if argv[0] in SETS:
         words += ["--verify-timeout", verify]
@@ -92,7 +92,7 @@ def test_probe_is_http_alone_and_needs_no_stopped_driver():
         answer, status = run(fake, "probe", "--ip", A, expect="reported", stopped=False)
         assert status == 0
         assert answer["identity"] == {"vendor": "seyond", "model": "w", "serial": "SEY-FAKE-0001", "mac": None, "firmware": "fake-fw-1.2.3"}
-        assert answer["sessions"] == {"command": 0, "http": 3, "max_concurrent": 0}
+        assert answer["sessions"] == {"command": 0, "http": 4, "max_concurrent": 0}  # the 4th: get-lidar-info, no answer
         assert fake.received == [] and fake.connections == 0
         assert fake.requests == ["/command/?get_sn", "/command/?get_model", "/command/?get_fw_version"]
 
@@ -111,7 +111,7 @@ def test_get_net_reports_what_the_sensor_says():
             "channel": "tcp8002+http"}
         assert answer["identity"]["serial"] == "SEY-FAKE-0001" and answer["warnings"] == []
         assert fake.received == ["get_network", "get_i_config time", "get_status"]
-        assert answer["sessions"] == {"command": 3, "http": 5, "max_concurrent": 1}
+        assert answer["sessions"] == {"command": 3, "http": 6, "max_concurrent": 1}  # incl. get-lidar-info (no REST port here)
 
 
 def test_a_sensor_on_gptp_and_its_own_clock_is_reported_so():

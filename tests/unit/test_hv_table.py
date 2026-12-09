@@ -318,7 +318,7 @@ def test_get_hv_table_saves_the_sensors_table(tool, tmp_path):
     assert answer["table"] == {"type": 100, "model": "Robin-W", "version": "0.1"} and answer["warnings"] == []
     assert fake.requests == ["/command/?get_sn", "/command/?get_model", "/command/?get_fw_version",
                              "/command/?get_anglehv_table"]
-    assert answer["sessions"] == {"command": 0, "http": 4, "max_concurrent": 0}
+    assert answer["sessions"] == {"command": 0, "http": 5, "max_concurrent": 0}  # incl. the get-lidar-info try (no REST port here)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["dock_west.hvtable", "recordings"]  # no temporary file left
 
 

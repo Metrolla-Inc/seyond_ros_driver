@@ -1,0 +1,15 @@
+{
+ "app_version": "release-2.3.1-el-lp-lidarapp-rc3.robine-lite-1016",
+ "board_name": "REL_0x86",
+ "board_version": 134,
+ "firmware_version": 1027,
+ "fpga_version": 621159860,
+ "mfginfo": {
+  "Alias": "RESV15",
+  "Location": "Innovusion",
+  "MAC": "04-C3-E6-40-D0-60",
+  "SN": "522332500015"
+ },
+ "model": "l",
+ "sn": "522332500015"
+}
