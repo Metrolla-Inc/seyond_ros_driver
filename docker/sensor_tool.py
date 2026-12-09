@@ -16,8 +16,10 @@ or 5 (unverified: a change was sent and the sensor did not answer with the new v
 Standard library only. The interface and the job around it (metrolla-hostd's `sensor.program`) are
 in metrolla-edge, docs/sensor-program.md.
 
-**This tool has not been run against a real sensor**; the commands it sends were tried by hand on a
-Robin-W and a Falcon K on 2 Dec 2026 (said below where it matters). Every fact has its source; what a
+Run against a real Robin E1X (firmware robine-lite-release-1027, 9 Dec 2026, Metrolla's 2.3.3 sensor
+certification): probe, get-net, set-net (to a new address and back, each with the restart) and
+set-ptp (time_stamping, then put back by hand); everything read back equal to the first read. The
+commands were also tried by hand on a Robin-W and a Falcon K on 2 Dec 2026 (said below where it matters). Every fact has its source; what a
 source does not say is marked "not known" and is read back, never assumed.
 
 Two channels. Paths are from this repository's root; SDK = src/seyond_lidar_ros/src/seyond_sdk
@@ -41,8 +43,10 @@ Two channels. Paths are from this repository's root; SDK = src/seyond_lidar_ros/
 
 What each command does:
 
-- **probe**: HTTP only: serial number, model letter, firmware. No MAC address: no command for it
-  is in any source.
+- **probe**: HTTP only: serial number, model letter, firmware, and the MAC address from
+  `GET /get-lidar-info` on the REST port 8088 where the sensor has one (a Robin E1X does; None
+  elsewhere). The model stays the letter (`l` is a Robin-ELITE / Robin E1X, `w` a Robin-W): the
+  fleet's PTP rules and the angle table go by it.
 - **get-net**: `get_network`, `get_i_config time`, `get_status` on TCP 8002 and `get_udp_ports_ip`
   over HTTP.
 - **set-net**: `set_network`. **It is known only from the vendor's closed tool**, the binary SDK
@@ -70,7 +74,9 @@ What each command does:
   src/sdk_client/lidar_client_communication.cpp:287-292, called from
   src/sdk_client/lidar_client.cpp:927-966 `get_set_udp_ports_ip`) and the sensor sends to the
   host that asked: the call carries ports and no address. What `get_udp_ports_ip` says now is
-  reported by get-net under `dest`, with `persistent: false`.
+  reported by get-net under `dest`; `persistent` is true for a multicast destination, which the
+  sensor keeps in its PCS_ENV file (a real Robin E1X, 9 Dec 2026: `set_udp_ports_ip` answered 200
+  and changed nothing; the maker's tool changed PCS_ENV and a restart applied it).
 - **set-ptp**: the two `[time]` keys the fleet's PTP service sets (Metrolla-Inc/
   core_system_containers at 9067b4a, fs/usr/sbin/run_ptp4l.sh:190-255): `ptp_automotive 0`
   (1 is gPTP, 802.1AS: the sensor then sends no PTP to a 1588 end-to-end grandmaster) and
@@ -406,7 +412,7 @@ def run_tool(argv, vendor: str, sessions: Sessions, handlers: dict, extra=None, 
 
 # ---- Seyond: the two channels ------------------------------------------------------------------------
 
-PORTS = {"command": 8002, "http": 8010}  # net_manager.h:55 kDefaultLidarPort; apps/example/demo.cpp:54
+PORTS = {"command": 8002, "http": 8010, "rest": 8088}  # net_manager.h:55 kDefaultLidarPort; apps/example/demo.cpp:54
 HTTP_READS = ("sn", "model", "fw_version", "udp_ports_ip", "time_sync_type")  # lidar_client_communication.cpp:162-172, :218-243; time_sync_type: tried on the sensors
 HTTP_TABLE = "anglehv_table"  # binary, lidar_client_communication.cpp:100-124 get_anglehv_table
 READ_COMMANDS = ("get_network", "get_i_config time", "get_status")
@@ -476,6 +482,24 @@ class Reader:
             body = answer.read(limit)
             return body if answer.status == 200 else None
         except (OSError, http.client.HTTPException):
+            return None
+        finally:
+            connection.close()
+            self.run.sessions.closed("http")
+
+    def lidar_info(self, ip: str, wait: float = 0.0):
+        """The JSON of `GET /get-lidar-info` on the sensor's REST port (8088), or None. A real Robin E1X
+        (firmware robine-lite-release-1027, 9 Dec 2026) answers it with its MAC address in
+        mfginfo.MAC; its link page on that port names it a read (tests/fixtures/sensor_tool/). Only
+        this one path is ever asked on that port: the page's other links include a reboot."""
+        self.run.sessions.opening("http")
+        connection = http.client.HTTPConnection(ip, PORTS["rest"], timeout=max(min(wait or self.run.args.timeout, 2.0), 0.2))
+        try:
+            connection.request("GET", "/get-lidar-info", headers={"Connection": "close"})
+            answer = connection.getresponse()
+            body = answer.read(65536)
+            return json.loads(body.decode("utf-8", "replace")) if answer.status == 200 else None
+        except (OSError, http.client.HTTPException, ValueError):
             return None
         finally:
             connection.close()
@@ -606,7 +630,19 @@ def identify(reader: Reader, ip: str, wait: float = 0.0) -> dict:
     model = model.split(":", 1)[1].strip() if model.lower().startswith("model:") else model  # "model: w" on TCP 8002 (lidar_communication.cpp:335)
     firmware = (reader.http(ip, "fw_version", wait) or "").splitlines()
     identity.update(serial=serial, model=model[:32] or None, firmware=firmware[0].strip()[:120] if firmware and firmware[0].strip() else None)
+    identity["mac"] = mac_of(reader.lidar_info(ip, wait), serial)
     return identity
+
+
+def mac_of(info, serial: str):
+    """The MAC address in a get-lidar-info answer (mfginfo.MAC, written with '-'), lowercase with ':';
+    None when there is none, it is not a MAC address, or the answer is another sensor's (serial)."""
+    if not isinstance(info, dict) or not isinstance(info.get("mfginfo"), dict):
+        return None
+    if str(info.get("sn") or info["mfginfo"].get("SN") or serial) != serial:
+        return None
+    mac = str(info["mfginfo"].get("MAC", "")).strip().lower().replace("-", ":")
+    return mac if re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", mac) else None
 
 
 def letter(identity: dict):
@@ -665,7 +701,14 @@ def source_of(config: dict):
 
 def read_dest(reader: Reader, ip: str, state: dict) -> None:
     """Where the sensor sends now, as `get_udp_ports_ip` says: data, message and status port, then
-    the address (lidar_client_communication.cpp:235-237). Not kept: the driver sets it at each start."""
+    the address (lidar_client_communication.cpp:235-237).
+
+    `persistent`: True for a multicast address. The driver's own request carries ports and no address
+    and makes the sensor send to the host that asked (unicast), so a multicast destination is one the
+    sensor keeps: on a real Robin E1X (9 Dec 2026) it is the UDP_IP and UDP_PORT_* lines of its
+    internal file PCS_ENV, which only the maker's tool changes (download/upload_internal_file, then
+    a restart), and the driver's request does not change it. False otherwise: what a unicast
+    destination came from is not known here."""
     parts = [part.strip() for part in (reader.http(ip, "udp_ports_ip") or "").split(",")]
     dest = state["dest"]
     dest["persistent"] = False
@@ -673,6 +716,7 @@ def read_dest(reader: Reader, ip: str, state: dict) -> None:
         address = _address(parts[3])
         dest.update(ip=None if address in (None, "0.0.0.0") else address, data_port=int(parts[0]) or None,
                     message_port=int(parts[1]) or None, status_port=int(parts[2]) or None)
+        dest["persistent"] = bool(dest["ip"]) and ipaddress.IPv4Address(dest["ip"]).is_multicast
 
 
 def state_of(run: Run, reader: Reader, ip: str, parts: tuple, wait: float = 0.0) -> dict:
@@ -715,8 +759,10 @@ def get_net(run: Run) -> None:
 
 def set_dest(run: Run) -> None:
     run.out["wanted"] = {"dest": {"ip": run.args.dest_ip, "data_port": run.args.data_port}}
-    whole(run, "dest", [("dest", "a Seyond keeps no destination: the driver asks for the stream at each start and the sensor sends "
-                                 "to the host that asked, on the port the driver named (its data_port)")])
+    whole(run, "dest", [("dest", "a Seyond keeps no destination this tool can set: the driver asks for the stream at each start and "
+                                 "the sensor sends to the host that asked, on the port the driver named (its data_port); a "
+                                 "destination the sensor keeps (a multicast one: get-net says persistent) is in its PCS_ENV file, "
+                                 "which only the maker's tool changes (upload_internal_file PCS_ENV, then a restart)")])
 
 
 def net_differs(wanted: dict, have: dict) -> list:

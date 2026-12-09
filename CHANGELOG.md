@@ -1,6 +1,11 @@
 # CHANGELOG 
 
-## [Unreleased] (next tag: v1.0.4-metrolla.4)
+## [Unreleased] (next tag: v1.0.4-metrolla.5)
+
+### Fixed
+- **sensor-tool on a real Robin E1X** (2.3.3 sensor certification, firmware robine-lite-release-1027): `probe` and `get-net` give the MAC address (REST port 8088 `GET /get-lidar-info`, `mfginfo.MAC`; still `null` on a sensor without that port); a multicast destination is reported `persistent: true` (the sensor keeps it in its PCS_ENV file; the driver's `set_udp_ports_ip` answers 200 and changes nothing there); `set-dest` says where a kept destination lives. Tests on the sensor's own answers: `tests/unit/test_sensor_tool_real.py`, fixtures in `tests/fixtures/sensor_tool/`. Writes unchanged.
+
+## v1.0.4-metrolla.4
 
 Recording parity for the 2.3.3 pcap release (a recording replays exactly as live does) and the
 playback state file. Each line names the tests that prove it.
