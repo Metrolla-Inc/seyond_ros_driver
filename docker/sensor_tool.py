@@ -491,7 +491,7 @@ class Reader:
         """The JSON of `GET /get-lidar-info` on the sensor's REST port (8088), or None. A real Robin E1X
         (firmware robine-lite-release-1027, 9 Dec 2026) answers it with its MAC address in
         mfginfo.MAC; its link page on that port names it a read (tests/fixtures/sensor_tool/). Only
-        this one path is ever asked on that port: the page's other links include a reboot."""
+        this one path is ever asked on that port: other paths there change the sensor."""
         self.run.sessions.opening("http")
         connection = http.client.HTTPConnection(ip, PORTS["rest"], timeout=max(min(wait or self.run.args.timeout, 2.0), 0.2))
         try:

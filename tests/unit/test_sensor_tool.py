@@ -111,7 +111,7 @@ def test_get_net_reports_what_the_sensor_says():
             "channel": "tcp8002+http"}
         assert answer["identity"]["serial"] == "SEY-FAKE-0001" and answer["warnings"] == []
         assert fake.received == ["get_network", "get_i_config time", "get_status"]
-        assert answer["sessions"] == {"command": 3, "http": 5, "max_concurrent": 1}
+        assert answer["sessions"] == {"command": 3, "http": 6, "max_concurrent": 1}  # incl. get-lidar-info (no REST port here)
 
 
 def test_a_sensor_on_gptp_and_its_own_clock_is_reported_so():
