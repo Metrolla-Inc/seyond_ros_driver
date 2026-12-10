@@ -55,8 +55,11 @@ def test_defaults_are_the_vendor_config_except_the_deliberate_ones():
     vendor = VENDOR_CONFIG["lidars"][0]["lidar"]
     ours = doc["lidars"][0]["lidar"]
     differ = {k for k in ours if vendor.get(k) != ours[k]}
-    # Relative topics (they follow SENSOR_ID; without it they are the vendor's absolute names).
-    assert differ == {"packet_topic", "frame_topic"}
+    # Relative topics (they follow SENSOR_ID; without it they are the vendor's absolute names), and
+    # the Metrolla key time_source (absent from the vendor file, where the driver takes "auto" too).
+    assert differ == {"packet_topic", "frame_topic", "time_source"}
+    assert ours["time_source"] == "auto" and "time_source" not in vendor
+    assert 'tmp_config.time_source = lidar_config["lidar"]["time_source"].as<std::string>("auto");' in YAML_TOOLS
     assert vendor["packet_topic"] == "/" + ours["packet_topic"]
     assert vendor["frame_topic"] == "/" + ours["frame_topic"]
     for key, value in VENDOR_CONFIG["common"].items():
@@ -75,10 +78,11 @@ def test_udp_port_selects_udp_data_and_continue_live_gates_the_start_retry():
     assert re.search(r"while \(start_val != 0 && param_\.continue_live && is_running_\);", DRIVER)
 
 
-def test_clouds_carry_the_sensors_time():
-    """Why TIME_MODE=host is refused: the frame stamp is the packets' ts_start_us; only the Metrolla
-    key stamp_host_time (recording mode) changes it, and without the key it is the recorded time."""
-    assert "frame_data.timestamp = frame_start_ts_;" in DRIVER
+def test_clouds_carry_the_time_sources_stamp():
+    """The frame stamp is frame_stamp_us(): for a live sensor the time_source's choice between the
+    packets' ts_start_us and this host's clock (tests/unit/test_time_source.py), for a recording the
+    packets' ts_start_us; then only the Metrolla key stamp_host_time (recording mode) changes it."""
+    assert "frame_data.timestamp = frame_stamp_us();" in DRIVER
     assert "frame_start_ts_ = pkt->common.ts_start_us;" in DRIVER
     assert "int64_t ts_ns = frameStampNs(timestamp);" in ADAPTER
     assert "const int64_t recorded_ns = static_cast<int64_t>(timestamp_us * 1000);" in ADAPTER
@@ -139,7 +143,7 @@ def test_recording_render_keys_are_read_with_their_types(tmp_path, monkeypatch):
                RECORDING_STATE_FILE=s.STATE_DIR + "west.json", MIN_RANGE="0.4", MAX_RANGE="150")
     lidar = yaml.safe_load(s.render(s.parse(env)))["lidars"][0]["lidar"]
     known = reads("lidar")
-    assert set(known) == set(lidar)
+    assert set(known) == set(lidar) | {"time_source"}  # live only: a recording keeps its recorded time
     for key in ("pcap_file", "file_rewind", "packet_rate", "lidar_ip", "udp_port", "recording_state_file",
                 "min_range", "max_range"):
         assert isinstance(lidar[key], known[key]) and not isinstance(lidar[key], bool), key

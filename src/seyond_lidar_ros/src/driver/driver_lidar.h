@@ -44,6 +44,7 @@ USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 #include "point_types.h"
+#include "time_source.hpp"
 #include "sdk_common/inno_lidar_packet.h"
 #include "sdk_common/ring_id_converter_interface.h"
 #include "utils/inno_lidar_log.h"
@@ -95,6 +96,9 @@ struct LidarConfig {
   bool stamp_host_time = false;
   // Metrolla: where a pcap source writes its playback state (recording_state.hpp); "" = nowhere.
   std::string recording_state_file = "";
+  // Metrolla: the clouds' time source for a live sensor (time_source.hpp): "auto" (the sensor's clock
+  // while its packets say it is synced, else this host's clock), "host" or "sensor" (the vendor's).
+  std::string time_source = "auto";
 
   double max_range = 2000.0;  // unit: meter
   double min_range = 0.1;     // unit: meter
@@ -177,6 +181,10 @@ class DriverLidar {
   template <typename PointType>
   void point_xyz_data_parse(bool is_use_refl, uint32_t point_num, PointType point_ptr);
   void start_publish_thread();
+  // Metrolla: a frame's first packet (its sensor time, this host's time, the sync state), and the
+  // frame's stamp from them (time_source.hpp).
+  void begin_frame(const InnoDataPacket *pkt);
+  double frame_stamp_us();
 
  public:
   LidarConfig param_;
@@ -186,6 +194,15 @@ class DriverLidar {
   // Metrolla: compact packets seen without the table, and when that was last logged.
   uint64_t table_failures_{0};
   std::chrono::steady_clock::time_point table_failure_logged_{};
+  // Metrolla: the clouds' time source (time_source.hpp). live_time_source_ is false for a file or
+  // rosbag source, which keeps the recorded time (stamp_host_time decides there).
+  bool live_time_source_{false};
+  metrolla::FrameStamper frame_stamper_;
+  double frame_host_ts_{0.0};
+  unsigned frame_sync_type_{0};
+  metrolla::RepeatLimiter time_source_log_limiter_;
+  // Metrolla: the sensor's relayed ptp4l lines ([FROM_PTP4L]), first of each kind then once a minute.
+  metrolla::RepeatLimiter ptp_log_limiter_;
 
   pcl::PointCloud<SeyondPoint>::Ptr pcl_pc_ptr;
   uint64_t reserve_size_{100000};

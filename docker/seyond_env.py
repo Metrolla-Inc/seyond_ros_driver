@@ -74,10 +74,17 @@ DEFAULT_MAX_RANGE = 2000.0  # vendor config.yaml max_range
 
 TRUE_WORDS = ("1", "true", "yes", "on")
 FALSE_WORDS = ("0", "false", "no", "off")
-# The Seyond driver stamps clouds with the sensor's own clock (ts_start_us of the packets); it has
-# no host-time option, so "host" is refused rather than silently ignored.
-TIME_MODES = ("sensor", "gps", "ptp", "ntp")
-DEFAULT_TIME_MODE = "sensor"
+# TIME_MODE -> the Metrolla driver key time_source (src/driver/time_source.hpp), live sensors only.
+# auto: the sensor's clock (the packets' ts_start_us) while every data packet says the sensor is synced
+# (timestamp_sync_type GPS_LOCKED 4, PTP_LOCKED 7 or NTP_LOCKED 11, and a time after 2000-01-01),
+# else this host's clock at the frame's first packet. host: always this host's clock. sensor: always
+# the sensor's clock (the vendor driver; an unsynced sensor stamps from 1970). gps, ptp and ntp are
+# accepted as before and mean sensor: the sensor's clock, synchronised that way (this image does not
+# program the sensor's time source).
+TIME_MODES = ("auto", "host", "sensor", "gps", "ptp", "ntp")
+DEFAULT_TIME_MODE = "auto"
+TIME_SOURCES = {"auto": "auto", "host": "host", "sensor": "sensor", "gps": "sensor", "ptp": "sensor",
+                "ntp": "sensor"}
 
 # Recording playback (RECORDING_FILE). The product mounts recordings read-only at this directory.
 RECORDINGS_DIR = "/var/lib/metrolla/recordings/"
@@ -186,7 +193,7 @@ ACCEPTED = {
     "HOST_IP": "the host's IPv4 address on the sensor network, optionally with /1-/32",
     "FRAME_ID": f"letters, digits and '_', not starting with a digit (default {DEFAULT_FRAME_ID})",
     "POINTCLOUD_TOPIC": f"a ROS topic name (default {DEFAULT_TOPIC})",
-    "TIME_MODE": f"sensor, gps, ptp or ntp (default {DEFAULT_TIME_MODE})",
+    "TIME_MODE": f"auto, host, sensor, gps, ptp or ntp (default {DEFAULT_TIME_MODE})",
     "PUBLISH_SCAN": "0, false, no or off (the Seyond driver publishes no LaserScan)",
     "SEYOND_RUN_DIR": f"an absolute directory path (default {DEFAULT_RUN_DIR})",
     "MIN_RANGE": f"a distance in metres >= 0, below MAX_RANGE (default {DEFAULT_MIN_RANGE})",
@@ -464,15 +471,12 @@ def parse(env: Mapping[str, str]) -> Settings:
     time_mode = DEFAULT_TIME_MODE
     value = get("TIME_MODE")
     if value:
-        if value.lower() == "host":
-            problems.append(f"TIME_MODE={shown(value)} is not supported by this image; accepted: "
-                            "sensor (the default), gps, ptp or ntp. The Seyond driver always stamps "
-                            "clouds with the sensor's clock; synchronise the sensor instead")
-        elif value.lower() not in TIME_MODES:
+        if value.lower() not in TIME_MODES:
             problems.append(f"TIME_MODE={shown(value)} is not a time mode; accepted, any case: "
-                            "sensor (the default), gps, ptp or ntp (all stamp with the sensor's own "
-                            "time; the sensor must be synchronised that way, this image does not "
-                            "program it)")
+                            "auto (the default: the sensor's clock once the sensor is synced, else "
+                            "this host's clock), host (always this host's clock), sensor (always the "
+                            "sensor's clock), or gps, ptp, ntp (the same as sensor; this image does not "
+                            "program the sensor's time source)")
         else:
             time_mode = value.lower()
 
@@ -948,6 +952,10 @@ def lidar_parameters(s: Settings) -> list[tuple[str, object]]:
             # driver never asks for the table (which a recording cannot answer).
             from_env["hv_table_file"] = s.recording.hv_table
     params = [(k, from_env[k] if v is ENV_SET or k in from_env else v) for k, v in LIDAR_PARAMS]
+    if not s.recording:
+        # Metrolla key (driver_lidar.cc frame_stamp_us, time_source.hpp): the clouds' time source for a
+        # live sensor. A recording keeps its recorded time (stamp_host_time below decides).
+        params.append(("time_source", TIME_SOURCES[s.time_mode]))
     if s.recording:
         # Metrolla key (driver_lidar.h, ros2_driver_adapter.hpp frameStampNs), only in recording
         # mode so a live render stays the vendor's keys: true = host-clock stamps with the recorded
@@ -973,12 +981,23 @@ def yaml_scalar(value: object) -> str:
     raise TypeError(f"cannot render {value!r}")
 
 
+def time_mode_line(s: Settings) -> str:
+    if s.recording:
+        return (f"# TIME_MODE {s.time_mode}: not used for a recording (RECORDING_STAMPS decides the "
+                "clouds' stamps).")
+    return f"# TIME_MODE {s.time_mode}: " + {
+        "auto": "the sensor's clock while its packets say it is synced (PTP, NTP or GPS locked), "
+                "else this host's clock at each frame's first packet; never back in time at a change.",
+        "host": "this host's clock at each frame's first packet.",
+    }.get(s.time_mode, "the sensor's own clock, as the vendor driver (an unsynced sensor stamps from "
+                       "1970); the sensor must be synchronised that way, this image does not program it.")
+
+
 def render(s: Settings) -> str:
     lines = [
         f"# Rendered from the environment by the {PROG} image ({CONTRACT_SWITCH}=1); do not edit.",
         f"# LIDAR_MODEL {s.model}: the SDK identifies the sensor from its packets.",
-        f"# TIME_MODE {s.time_mode}: clouds carry the sensor's own time (the driver has no host-time "
-        "option); the sensor must be synchronised that way, this image does not program it.",
+        time_mode_line(s),
     ]
     if s.host_ip:
         lines.append(f"# HOST_IP {s.host_ip}: checked against SENSOR_IP; the driver does not use it")

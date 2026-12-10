@@ -46,7 +46,7 @@ def test_minimal_environment_defaults():
     st = s.parse(BASE)
     assert (st.model, st.sensor_ip, st.sensor_id) == ("Robin-W", "172.168.1.10", None)
     assert (st.data_port, st.device_port) == (8010, 8010)
-    assert (st.frame_id, st.topic, st.time_mode) == ("seyond", "iv_points", "sensor")
+    assert (st.frame_id, st.topic, st.time_mode) == ("seyond", "iv_points", "auto")
     assert st.config_path == "/tmp/seyond/config.yaml" and st.node_fqn == "/seyond"
 
 
@@ -86,7 +86,7 @@ def test_packet_topic_is_relative():
     assert lidar(env(SENSOR_ID="west"))["packet_topic"] == "iv_packets"
 
 
-@pytest.mark.parametrize("mode", ["sensor", "gps", "ptp", "NTP"])
+@pytest.mark.parametrize("mode", ["auto", "host", "HOST", "sensor", "gps", "ptp", "NTP"])
 def test_time_modes(mode):
     assert s.parse(env(TIME_MODE=mode)).time_mode == mode.lower()
 
@@ -113,9 +113,10 @@ def test_bad_models(raw, needle):
     assert any(p.startswith("LIDAR_MODEL") and needle in p for p in refused(env(LIDAR_MODEL=raw)))
 
 
-def test_host_time_is_refused_with_the_reason():
-    problems = refused(env(TIME_MODE="host"))
-    assert "always stamps clouds with the sensor's clock" in problems[0]
+def test_an_unknown_time_mode_is_refused_with_the_accepted_list():
+    (problem,) = refused(env(TIME_MODE="tai"))
+    assert problem.startswith("TIME_MODE='tai' is not a time mode; accepted, any case: auto (the default")
+    assert "host (always this host's clock), sensor (always the sensor's clock)" in problem
 
 
 @pytest.mark.parametrize("value", ["172.168.1", "172.168.1.256", "172.168.01.10", "0.0.0.0",
@@ -165,7 +166,7 @@ def test_unknown_contract_version(value):
 
 def test_all_problems_at_once():
     assert len(refused({"METROLLA_DRIVER_CONTRACT": "1", "LIDAR_MODEL": "x", "SENSOR_IP": "x",
-                        "TIME_MODE": "host", "DATA_PORT": "1"})) == 4
+                        "TIME_MODE": "tai", "DATA_PORT": "1"})) == 4
 
 
 # ---------------------------------------------------------------- argv, check, run

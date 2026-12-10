@@ -1,6 +1,51 @@
 # CHANGELOG 
 
-## [Unreleased] (next tag: v1.0.4-metrolla.5)
+## [Unreleased] (next tag: v1.0.4-metrolla.6)
+
+2.3.3 sensor certification findings on a real Robin E1X without a PTP grandmaster: every cloud was
+stamped 1970 + the sensor's uptime, the contract refused `TIME_MODE=host`, and the driver relayed the
+sensor's own ptp4l lines 1.4 times a second (895 of 1,210 driver lines in 635 s).
+
+### Changed
+- **`TIME_MODE` auto, the new default** (contract mode; the driver key `time_source`, also when a
+  vendor-format file or `start.py` leaves it out). Clouds of a live sensor carry the sensor's clock
+  (the packets' `ts_start_us`, as before) while the sensor is synced, and this host's clock at the
+  frame's first packet otherwise. "Synced" is read from every data packet's
+  `InnoCommonHeader.timestamp_sync_type` (the SDK's `enum InnoTimeSyncType`): `GPS_LOCKED` (4),
+  `PTP_LOCKED` (7) or `NTP_LOCKED` (11), with a time after 2000-01-01. Seen on real sensors: the
+  unsynced E1X sent 14 (`PTP_LOST`) and a 1970 time, a Robin-W on NTP sent 11 with the right UTC time.
+  When the source changes the stamp is at least the last one + 1 ms (never back in time), and the
+  driver logs one line naming the source and the sensor's sync state (per direction at most one a
+  minute, with the number held back). A synced sensor's stamps are exactly as before.
+- Legacy mode (the fleets' bind-mounted `config.yaml`, `start.py` parameters): the entrypoint and the
+  rendered files are unchanged (`tests/legacy`), but the driver's default is `auto` there too: an
+  unsynced sensor's clouds now carry this host's clock instead of 1970; a synced sensor's are as before.
+  Set `time_source: sensor` in such a file to keep the old stamps.
+- `TIME_MODE=host` is accepted: always this host's clock at the frame's first packet. `sensor` keeps
+  the vendor behaviour (always the sensor's clock, 1970 when unsynced); `gps`, `ptp` and `ntp` are
+  still accepted and mean `sensor`, as before. Anything else is refused with the accepted list.
+- A recording is not affected: it keeps its recorded time and `RECORDING_STAMPS` decides as before
+  (`time_source` is rendered for a live sensor only; the header says TIME_MODE is not used).
+  Packet mode (`packet_mode: true`), the IMU and the points' own `timestamp` keep the sensor's time.
+- Goldens: every live render gains `time_source` (`auto`, or `sensor` where the case sets `ptp`/`gps`)
+  and a new TIME_MODE header line; recording renders only the header line. `refused-host-time` is now
+  `robin-w-host-time` (accepted, `time_source: "host"`); new `robin-e1x-sensor-time`.
+
+### Fixed
+- **The sensor's relayed PTP lines are rate-limited**: a remote warning tagged `[FROM_PTP4L]`
+  ("Waiting for ptp4l...", "selected local clock ... as best master") is logged the first time, then
+  at most once a minute per kind (the text after the tag, digits folded), with the number held back.
+  Every other sensor message is logged as before.
+
+Proved by `tests/unit/test_time_source.py` (`time_source.hpp` compiled with g++ and driven with
+explicit clock values: the synced rule for all 16 sync types, the stamps of each mode, the switch in
+both directions, the limiter over 150 s of the E1X's lines, the line kinds; the driver's wiring and
+the SDK field read as text; the contract's mapping), the updated `tests/unit/test_env.py`,
+`test_recording.py`, `test_recording_state.py`, `test_vendor_contract.py`, and the regression goldens.
+Not proven: a real sensor (no sensor access); the live path is not in the smoke tier (it has no fake
+live sensor), so the driver change is built by the smoke job and covered by the unit tier only.
+
+## v1.0.4-metrolla.5
 
 ### Fixed
 - **sensor-tool on a real Robin E1X** (2.3.3 sensor certification, firmware robine-lite-release-1027): `probe` and `get-net` give the MAC address (REST port 8088 `GET /get-lidar-info`, `mfginfo.MAC`; still `null` on a sensor without that port); a multicast destination is reported `persistent: true` (the sensor keeps it in its PCS_ENV file; the driver's `set_udp_ports_ip` answers 200 and changes nothing there); `set-dest` says where a kept destination lives. Tests on the sensor's own answers: `tests/unit/test_sensor_tool_real.py`, fixtures in `tests/fixtures/sensor_tool/`. Writes unchanged.

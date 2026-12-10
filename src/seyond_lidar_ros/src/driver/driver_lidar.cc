@@ -36,6 +36,7 @@ USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <utility>
 
 #include "recording_state.hpp"
+#include "time_source.hpp"
 
 #include "sdk_common/inno_lidar_api.h"
 #include "sdk_common/inno_lidar_other_api.h"
@@ -142,6 +143,16 @@ DriverLidar::DriverLidar(const LidarConfig& lidar_config) {
   T_2_0_ = Eigen::Matrix4f::Identity();
   init_transform_matrix();
   input_parameter_check();
+
+  // Metrolla: the clouds' time source. Only a live sensor uses it; a file or rosbag source keeps the
+  // recorded time (stamp_host_time decides in the ROS 2 adapter).
+  metrolla::TimeSource time_source = metrolla::TimeSource::kAuto;
+  if (!metrolla::ParseTimeSource(param_.time_source, &time_source)) {
+    inno_log_error("%s, time_source '%s' is not auto, host or sensor: using auto", param_.lidar_name.c_str(),
+                   param_.time_source.c_str());
+  }
+  frame_stamper_ = metrolla::FrameStamper(time_source);
+  live_time_source_ = param_.pcap_file.empty() && param_.inno_pc_file.empty() && !param_.replay_rosbag;
 
   if (param_.hv_table_file.size() > 0) {
     std::ifstream ifs(param_.hv_table_file, std::ios::binary);
@@ -480,6 +491,7 @@ int32_t DriverLidar::lidar_data_callback(const InnoDataPacket *pkt) {
 
   if (current_frame_id_ == -1) {
     frame_start_ts_ = pkt->common.ts_start_us;
+    begin_frame(pkt);
     current_frame_id_ = pkt->idx;
     inno_log_info("%s, get first frame id %lu", param_.lidar_name.c_str(), current_frame_id_);
     return 0;
@@ -521,6 +533,7 @@ int32_t DriverLidar::lidar_data_callback(const InnoDataPacket *pkt) {
     packet_publish_cb_(reinterpret_cast<const int8_t *>(pkt), pkt_len, frame_start_ts_, is_next_frame);
     if (is_next_frame) {
       frame_start_ts_ = pkt->common.ts_start_us;
+      begin_frame(pkt);
     }
   } else {
     if (is_next_frame) {
@@ -541,13 +554,14 @@ int32_t DriverLidar::lidar_data_callback(const InnoDataPacket *pkt) {
         }
         FrameData frame_data;
         frame_data.cloud_ptr = pcl_pc_ptr;
-        frame_data.timestamp = frame_start_ts_;
+        frame_data.timestamp = frame_stamp_us();
         frame_data_queue_.push(frame_data);
       }
       if (is_empty) {
         pcl_pc_cv_.notify_one();
       }
       frame_start_ts_ = pkt->common.ts_start_us;
+      begin_frame(pkt);
       pcl_pc_ptr = pcl::PointCloud<SeyondPoint>::Ptr(new pcl::PointCloud<SeyondPoint>());
       pcl_pc_ptr->points.reserve(reserve_size_);
     }
@@ -637,6 +651,39 @@ void DriverLidar::point_xyz_data_parse(bool is_use_refl, uint32_t point_num, Poi
   }
 }
 
+void DriverLidar::begin_frame(const InnoDataPacket *pkt) {
+  frame_host_ts_ = std::chrono::duration<double, std::micro>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  frame_sync_type_ = pkt->common.timestamp_sync_type;
+}
+
+double DriverLidar::frame_stamp_us() {
+  if (!live_time_source_) {
+    return frame_start_ts_;  // a recording: the recorded time, as before
+  }
+  const metrolla::FrameStamper::Stamp stamp = frame_stamper_.Next(frame_start_ts_, frame_host_ts_, frame_sync_type_);
+  // One line when the source changes: per direction at most one a minute, with the number held back.
+  uint64_t held = 0;
+  if (stamp.changed &&
+      time_source_log_limiter_.Allow(stamp.sensor ? "sensor" : "host", std::chrono::steady_clock::now(), &held)) {
+    const metrolla::TimeSource mode = frame_stamper_.mode();
+    const bool synced = metrolla::SensorTimeSynced(frame_sync_type_, frame_start_ts_);
+    const char *clock = stamp.sensor ? "the sensor's clock" : "this host's clock at each frame's first packet";
+    if (mode == metrolla::TimeSource::kHost || (stamp.sensor && synced)) {
+      inno_log_info("%s, time_source %s: clouds are stamped with %s (sensor time sync %s, %u; %llu changes "
+                    "held back before this line)", param_.lidar_name.c_str(), metrolla::TimeSourceName(mode), clock,
+                    metrolla::SyncTypeName(frame_sync_type_), frame_sync_type_, static_cast<unsigned long long>(held));
+    } else {
+      inno_log_warning("%s, time_source %s: clouds are stamped with %s; the sensor is not synced (time sync %s, "
+                       "%u; sensor time %.3f s since 1970; %llu changes held back before this line)",
+                       param_.lidar_name.c_str(), metrolla::TimeSourceName(mode), clock,
+                       metrolla::SyncTypeName(frame_sync_type_), frame_sync_type_, frame_start_ts_ / 1e6,
+                       static_cast<unsigned long long>(held));
+    }
+  }
+  return stamp.us;
+}
+
 void DriverLidar::lidar_message_callback(uint32_t from_remote, enum InnoMessageLevel level, enum InnoMessageCode code,
                                           const char *msg) {
   const char *remote = "";
@@ -653,6 +700,20 @@ void DriverLidar::lidar_message_callback(uint32_t from_remote, enum InnoMessageL
                   param_.lidar_name.c_str(), param_.file_rewind + 1);
   }
   if (level == INNO_MESSAGE_LEVEL_WARNING) {
+    // Metrolla: the sensor relays its own ptp4l's lines; without a grandmaster that is ~2 lines/s
+    // ("Waiting for ptp4l...", "selected local clock ... as best master"). The first of each kind is
+    // logged, then at most one a minute with the number held back.
+    std::string ptp_key;
+    if (from_remote && metrolla::PtpRelayKey(msg, &ptp_key)) {
+      uint64_t held = 0;
+      if (!ptp_log_limiter_.Allow(ptp_key, std::chrono::steady_clock::now(), &held)) {
+        return;
+      }
+      inno_log_warning("%s%s level=%d, code=%d, message=%s (sensor PTP line: repeats are logged at most once a "
+                       "minute; %llu held back since the last)", remote, inno_log_header_g[level], level, code, msg,
+                       static_cast<unsigned long long>(held));
+      return;
+    }
     inno_log_warning("%s%s level=%d, code=%d, message=%s", remote, inno_log_header_g[level], level, code, msg);
   } else if (level < INNO_MESSAGE_LEVEL_WARNING) {
     inno_log_error("%s%s level=%d, code=%d, message=%s", remote, inno_log_header_g[level], level, code, msg);
