@@ -124,7 +124,8 @@ def test_same_topic_frame_namespace_as_live(recordings):
               "DATA_PORT": "8010"}
     live = lidar(dict(LIVE, **common))
     rec = lidar(dict(REC, SENSOR_IP="172.168.1.10", **common))
-    assert {k for k in live if live[k] != rec[k]} == {"pcap_file", "file_rewind"}
+    assert {k for k in live if k not in rec or live[k] != rec[k]} == {"pcap_file", "file_rewind", "time_source"}
+    assert "time_source" not in rec  # a recording keeps its recorded time (RECORDING_STAMPS decides)
     assert s.node_argv(s.parse(dict(LIVE, **common))) == s.node_argv(s.parse(dict(REC, **common)))
 
 
@@ -370,7 +371,7 @@ def test_unreadable(recordings):
 
 
 def test_file_problems_come_with_the_other_problems(recordings):
-    problems = refused(dict(REC, RECORDING_FILE=DIR + "none.pcap", TIME_MODE="host"))
+    problems = refused(dict(REC, RECORDING_FILE=DIR + "none.pcap", TIME_MODE="tai"))
     assert [p.split("=")[0] for p in problems] == ["TIME_MODE", "RECORDING_FILE"]
 
 

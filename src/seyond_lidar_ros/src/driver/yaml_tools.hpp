@@ -101,6 +101,8 @@ class YamlTools {
         // Metrolla (recording playback): absent in the vendor files, so false there.
         tmp_config.stamp_host_time = lidar_config["lidar"]["stamp_host_time"].as<bool>(false);
         tmp_config.recording_state_file = lidar_config["lidar"]["recording_state_file"].as<std::string>("");
+        // Metrolla (TIME_MODE): absent in the vendor files, so "auto" there too (time_source.hpp).
+        tmp_config.time_source = lidar_config["lidar"]["time_source"].as<std::string>("auto");
 
         tmp_config.max_range = lidar_config["lidar"]["max_range"].as<double>(2000.0);
         tmp_config.min_range = lidar_config["lidar"]["min_range"].as<double>(0.1);
@@ -146,6 +148,7 @@ class YamlTools {
       "\thv_table_file: %s\n"
       "\tpacket_rate: %d\n"
       "\tfile_rewind: %d\n"
+      "\ttime_source: %s\n"
       "\tmax_range: %f\n"
       "\tmin_range: %f\n"
       "\tcoordinate_mode: %d\n"
@@ -165,7 +168,7 @@ class YamlTools {
       lidar_config.continue_live,
       lidar_config.inno_pc_file.c_str(),
       lidar_config.pcap_file.c_str(), lidar_config.hv_table_file.c_str(),
-      lidar_config.packet_rate, lidar_config.file_rewind, lidar_config.max_range,
+      lidar_config.packet_rate, lidar_config.file_rewind, lidar_config.time_source.c_str(), lidar_config.max_range,
       lidar_config.min_range, lidar_config.coordinate_mode, lidar_config.transform_enable,
       lidar_config.x, lidar_config.y, lidar_config.z, lidar_config.pitch,
       lidar_config.yaw, lidar_config.roll, lidar_config.transform_matrix.c_str());

@@ -2,7 +2,7 @@ exit 0
 --- stdout
 # Rendered from the environment by the seyond-driver image (METROLLA_DRIVER_CONTRACT=1); do not edit.
 # LIDAR_MODEL Robin-W: the SDK identifies the sensor from its packets.
-# TIME_MODE ptp: clouds carry the sensor's own time (the driver has no host-time option); the sensor must be synchronised that way, this image does not program it.
+# TIME_MODE ptp: the sensor's own clock, as the vendor driver (an unsynced sensor stamps from 1970); the sensor must be synchronised that way, this image does not program it.
 common:
   log_level: "info"
   fusion_enable: false
@@ -42,5 +42,6 @@ lidars:
       yaw: 0.0
       roll: 0.0
       transform_matrix: ""
+      time_source: "sensor"
 # exec: /opt/metrolla/seyond/install/seyond/lib/seyond/seyond_node --ros-args -r __ns:=/east -p config_path:=/tmp/seyond/config.yaml
 --- stderr

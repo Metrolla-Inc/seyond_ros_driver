@@ -141,7 +141,11 @@ def test_the_driver_calls_it_only_for_a_pcap_source():
 
 
 def test_frame_timestamps_are_microseconds():
-    """OnFrame takes seconds: the frame's timestamp is the packets' ts_start_us."""
-    assert "frame_data.timestamp = frame_start_ts_;" in DRIVER
+    """OnFrame takes seconds: a recording's frame timestamp is the packets' ts_start_us (TIME_MODE's
+    time_source applies to a live sensor only)."""
+    assert "frame_data.timestamp = frame_stamp_us();" in DRIVER
+    assert re.search(r"if \(!live_time_source_\) \{\s*return frame_start_ts_;", DRIVER)
+    assert ("live_time_source_ = param_.pcap_file.empty() && param_.inno_pc_file.empty() && "
+            "!param_.replay_rosbag;") in DRIVER
     assert "frame_start_ts_ = pkt->common.ts_start_us;" in DRIVER
     assert "constexpr double us_in_second_c = 1000000.0;" in DRIVER

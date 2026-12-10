@@ -54,7 +54,8 @@ and user (root) are unchanged.
 
 **Legacy mode** is unchanged: the command (image CMD `ros2 launch seyond start_with_config.py`,
 or the fleets' `bash -lc "... ros2 launch seyond start.py lidar_ip:=..."`) runs with the
-environment as given; `DUAL_LIDAR` selects `two-config.yaml` in `start_with_config.py`.
+environment as given; `DUAL_LIDAR` selects `two-config.yaml` in `start_with_config.py`. One driver difference
+from v1.0.4-metrolla.6: a file without the key `time_source` is stamped `auto` ("Cloud stamps" below).
 
 **Contract mode** follows the contract of the LSLiDAR, Quanergy and Hesai images
 (`Metrolla-Inc/lslidar_ros2_driver`, `Metrolla-Inc/quanergy_client_ros`,
@@ -76,7 +77,7 @@ what it accepts.
 | `HOST_IP` | no | IPv4, optionally `/1`-`/32`; not the sensor; with a prefix the sensor must be inside | none | a check only |
 | `FRAME_ID` | no | 1-64 of letters, digits, `_`, not starting with a digit | `seyond` | `frame_id` |
 | `POINTCLOUD_TOPIC` | no | a ROS topic name | `iv_points` (relative: `/iv_points` without `SENSOR_ID`) | `frame_topic` |
-| `TIME_MODE` | no | `sensor`, `gps`, `ptp`, `ntp`; **`host` is refused**: the driver always stamps with the sensor's clock | `sensor` | the file header only |
+| `TIME_MODE` | no | `auto`, `host`, `sensor`; `gps`, `ptp`, `ntp` (= `sensor`); any case | `auto` | the Metrolla key `time_source` (`auto`/`host`/`sensor`), live only (a recording: header only, `RECORDING_STAMPS` decides); "Cloud stamps" below |
 | `PUBLISH_SCAN` | no | false values only | — | the driver has no LaserScan |
 | `SEYOND_RUN_DIR` | no | an absolute path | `/tmp/seyond` | where `config.yaml` is written |
 | `MIN_RANGE` | no | metres: a decimal number >= 0, at most three decimals and 999999.999 (`0.4`, `2`, `2000.0`; not `nan`, `inf`, `1e3`, `+1`, `.4`, `0.4m`); below `MAX_RANGE` | `0.1` (vendor `config.yaml`) | `min_range` (points nearer are dropped); live and recording alike |
@@ -110,6 +111,49 @@ what it accepts.
   health check is built in (it would change legacy containers); compose can use
   `grep -qsx seyond_node /proc/[0-9]*/comm` (liveness only).
 - Without a sensor the node stays up and retries `inno_lidar_start` every 10 s (continue_live).
+
+### Cloud stamps (`TIME_MODE`, the key `time_source`, from v1.0.4-metrolla.6)
+
+The 2.3.3 certification of a real Robin E1X without a PTP grandmaster found every cloud stamped
+1970 + the sensor's uptime (the vendor driver stamps with the sensor's clock whatever its state) and
+the contract refusing `TIME_MODE=host`. `src/driver/time_source.hpp` (header only, unit-tested with g++)
+and `driver_lidar.cc` (`begin_frame`, `frame_stamp_us`) now stamp a live sensor's clouds by the key
+`time_source`:
+
+| `time_source` (TIME_MODE) | The cloud's stamp |
+|---|---|
+| `auto` (`auto`, the default; also when the key is absent: vendor files, the fleets' `config.yaml`, `start.py`) | the sensor's clock while it is synced, else this host's clock at the frame's first packet |
+| `host` (`host`) | this host's clock at the frame's first packet (`std::chrono::system_clock`, the ROS clock without sim time) |
+| `sensor` (`sensor`, `gps`, `ptp`, `ntp`) | the sensor's clock, the frame's `ts_start_us`: the vendor behaviour (an unsynced sensor stamps from 1970) |
+
+- **Synced** = the data packet's `InnoCommonHeader.timestamp_sync_type` (4 bits, `enum InnoTimeSyncType`,
+  `inno_lidar_packet.h`) is `GPS_LOCKED` (4), `PTP_LOCKED` (7) or `NTP_LOCKED` (11), **and** its
+  `ts_start_us` is after 2000-01-01. INIT, UNLOCKED, LOST, HOST, NONE and RECORDED are not synced. The
+  SDK itself never reads the field (only its Wireshark dissector names it). Real packets (2.3.3
+  certification captures, outside the repository): the E1X without a grandmaster (firmware
+  robine-lite-release-1027, `ptp-lost`) sent type 14 `PTP_LOST` in all 13,795 data packets read, with
+  `ts_start_us` 1970-01-01T00:23Z; a lab Robin-W set to NTP sent type 11 `NTP_LOCKED` in all 2,837, with
+  2026-12-02 UTC. A fleet Robin-W locked to the unit's ptp4l should send 7; not seen in a capture.
+- The decision is per frame, from the frame's first packet. When the source changes the stamp is
+  max(the new source's time, last stamp + 1 ms), so stamps never go back at a switch; within one
+  source they are that source's. A synced sensor's stamps are exactly the vendor's.
+- One log line at the first frame and at each change, naming the source and the sensor's sync state
+  (a warning when the sensor is not synced); per direction at most one a minute, with the number of
+  changes held back.
+- Not changed: a recording (pcap, `inno_pc`, rosbag replay) keeps the recorded time and
+  `stamp_host_time` (`RECORDING_STAMPS`) decides; packet mode (`packet_mode: true`) publishes the
+  sensor's `ts_start_us`; the IMU message and the points' own `timestamp` field keep the sensor's time.
+- Legacy mode: the entrypoint and the files are the released ones, but the driver reads an absent key
+  as `auto`, so an unsynced sensor's clouds carry this host's clock there too. `time_source: sensor`
+  in the file keeps the old stamps.
+
+**The sensor's PTP lines.** A Seyond relays its own ptp4l's log as remote messages tagged
+`[FROM_PTP4L]`; the E1X without a grandmaster gave "Waiting for ptp4l..." once a second and "selected
+local clock ... as best master" about every 2.5 s, each logged by the driver as a warning (895 of the
+1,210 driver lines in 635 s, 1.4 lines/s; with the limit: 2 kinds, about 22 lines in that time). Now a remote warning carrying the tag is logged the first time,
+then at most once a minute per kind (the text after the tag with digit runs folded to `#`, at most 64
+kinds), with "repeats are logged at most once a minute; N held back since the last". Other sensor
+messages, and every error, are logged as before.
 - `seyond_node` exits with status **0** when its YAML does not parse (vendor code): a
   `restart: on-failure` policy would not restart it. The contract's render always parses.
 
@@ -281,7 +325,7 @@ metrolla-edge's driver template would pass (instead of today's bind-mounted `con
       DATA_PORT: {{ sensor.data_port }}
       FRAME_ID: seyond
       POINTCLOUD_TOPIC: /iv_points           # or the default /<sensor.id>/iv_points
-      TIME_MODE: ptp
+      TIME_MODE: ptp                         # = sensor: 1970 stamps from an unsynced sensor; leave unset for auto
       ROS_LOCALHOST_ONLY: 1
 ```
 

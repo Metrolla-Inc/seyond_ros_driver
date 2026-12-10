@@ -306,6 +306,8 @@ class ROSNode {
     node_ptr_->get_parameter_or<std::string>("hv_table_file", lidar_config.hv_table_file, "");
     node_ptr_->get_parameter_or<int32_t>("packet_rate", lidar_config.packet_rate, 10000);
     node_ptr_->get_parameter_or<int32_t>("file_rewind", lidar_config.file_rewind, 0);
+    // Metrolla: the clouds' time source for a live sensor (time_source.hpp); "auto" when not given.
+    node_ptr_->get_parameter_or<std::string>("time_source", lidar_config.time_source, "auto");
 
     node_ptr_->get_parameter_or<double>("max_range", lidar_config.max_range, 2000.0);  // unit: meter
     node_ptr_->get_parameter_or<double>("min_range", lidar_config.min_range, 0.1);     // unit: meter
