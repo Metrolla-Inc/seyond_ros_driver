@@ -6,6 +6,17 @@
 stamped 1970 + the sensor's uptime, the contract refused `TIME_MODE=host`, and the driver relayed the
 sensor's own ptp4l lines 1.4 times a second (895 of 1,210 driver lines in 635 s).
 
+### Added
+- **`sensor-tool set-dest` changes a Seyond's destination** (it was always `unsupported`): it reads the
+  sensor's file PCS_ENV, changes `UDP_IP` and the three `UDP_PORT_*` and nothing else, sends it, reads it
+  back, restarts the sensor and verifies; a sensor that comes back saying something else gets the file it
+  had. **`metrolla-hostd`'s `sensor.program` runs set-dest for every Seyond**: with this image it writes the
+  file and restarts a sensor whose destination is not the unit's address and data port (also a multicast
+  one, `eth0`, or a commented-out `UDP_IP`), where it was told `unsupported` before. A sensor that does not
+  know the file commands is still `unsupported`. Proved by `tests/unit/test_sensor_tool.py` against a fake;
+  the bytes sent equal those of the maker's own `innovusion_lidar_util`, run against the same fake. Not
+  proven: a real sensor.
+
 ### Changed
 - **`TIME_MODE` auto, the new default** (contract mode; the driver key `time_source`, also when a
   vendor-format file or `start.py` leaves it out). Clouds of a live sensor carry the sensor's clock
