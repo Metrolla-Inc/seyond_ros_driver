@@ -11,6 +11,7 @@ import io
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -63,6 +64,8 @@ def hostd_check(status: int, output: str, vendor: str, command: str) -> dict:
 def quick(monkeypatch):
     monkeypatch.setattr(sensor_tool, "PAUSE", 0.05)
     monkeypatch.setattr(sensor_tool, "POLL_TIMEOUT", 0.5)
+    monkeypatch.setattr(sensor_tool, "SETTLE", 0.3)
+    monkeypatch.setattr(sensor_tool, "RESTART", 0.0)
     monkeypatch.setattr(sensor_tool, "ALLOW_LOOPBACK", True)
     monkeypatch.setattr(sensor_tool, "PORTS", dict(sensor_tool.PORTS))
 
@@ -211,9 +214,9 @@ def test_reads_and_dry_runs_send_no_write():
         assert status == 2 and answer["changed"] == ["net.ip"]
         answer, status = run(fake, "set-ptp", "--ip", A, *PTP, "--dry-run", expect="changes")
         assert status == 2 and answer["changed"] == ["ptp.ptp_automotive", "ptp.time_stamping"]
-        answer, status = run(fake, "set-dest", "--ip", A, *DEST, "--dry-run", expect="unsupported")
+        answer, status = run(fake, "set-dest", "--ip", A, *DEST, "--dry-run", expect="unsupported")  # this fake has no PCS_ENV
         assert status == 3
-        assert fake.writes() == [] and set(fake.received) <= set(sensor_tool.READ_COMMANDS)
+        assert fake.writes() == [] and set(fake.received) <= {*sensor_tool.READ_COMMANDS, sensor_tool.FILE_READ}
         assert fake.received and all(path.startswith("/command/?get_") for path in fake.requests)
         assert fake.stored == fake.live == {"ip": A, "netmask": MASK, "gateway": "0.0.0.0"} and fake.time == {"ptp_automotive": 1, "time_stamping": 1}
 
@@ -280,17 +283,248 @@ def test_never_two_control_connections_at_once():
 # --- set-dest ---------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
-@pytest.mark.parametrize("dest", [DEST, ["--dest-ip", "192.0.2.9", "--data-port", "9000"]])
-def test_set_dest_is_always_unsupported_and_contacts_nothing(extra, dest):
-    with FakeSeyond(A) as fake:  # also when what is asked for is where the sensor sends now
-        answer, status = run(fake, "set-dest", "--ip", A, *dest, *extra, expect="unsupported")
-        assert status == 3 and answer["exit_code"] == 3
-        assert [u["setting"] for u in answer["unsupported"]] == ["dest"] and "keeps no destination" in answer["unsupported"][0]["reason"]
-        assert answer["changed"] == [] and answer["sessions"] == {"command": 0, "http": 0, "max_concurrent": 0}
-        assert fake.received == [] and fake.requests == [] and fake.connections == 0
-    answer, status = run(FakeSeyond(A), "set-dest", "--ip", A, *DEST, expect="unsupported")  # no sensor at all: the same answer
-    assert status == 3
+# The file of a Robin-W (Seyond, Robin W1G user manual V2.2, page 13), with documentation's group address.
+ENV = (b"TCP_SERVICE_PORT=8010\nUDP_IP=239.0.0.91\nUDP_PORT_DATA=8100\nUDP_PORT_MESSAGE=8010\nUDP_PORT_STATUS=8010\n"
+       b"#UDP_PORT_STATUS_LOCAL=8009\nSTATUS_INTERVAL_MS=50\nREFLECTANCE=2\nMULTIRETURN=1\n"
+       b'LOG_OPTION="--log-filename /tmp/inno_pc_server.txt --log-file-rotate-number 3 --log-file-max-size-k 2000"\n'
+       b"MIN_RUN_TIME=5\nMIN_RUN_TIME_SLEEP=5\n")
+ENV_NOW = "8100,8010,8010,239.0.0.91"
+ENV_NEW = (ENV.replace(b"UDP_IP=239.0.0.91", b"UDP_IP=127.0.0.1").replace(b"DATA=8100", b"DATA=8010"))
+UPLOAD, REBOOT = "upload_internal_file PCS_ENV", "reboot 1"
+WANTED = {"ip": "127.0.0.1", "data_port": 8010, "message_port": 8010, "status_port": 8010}
+
+
+def with_env(**changes) -> FakeSeyond:
+    return FakeSeyond(A, **{"env": ENV, "udp": ENV_NOW, **changes})
+
+
+def said_what_it_had(answer: dict) -> bool:
+    return any("UDP_IP=239.0.0.91; UDP_PORT_DATA=8100" in w for w in answer["warnings"])
+
+
+def test_set_dest_changes_the_file_restarts_and_reads_back_and_is_idempotent():
+    with with_env() as fake:
+        answer, status = run(fake, "set-dest", "--ip", A, *DEST, expect="set")
+        assert status == 0 and answer["verified"] is True and answer["reboot"] == "sent" and answer["answers_at"] == A
+        assert answer["changed"] == ["dest.ip", "dest.data_port"] and answer["wanted"] == {"dest": WANTED}
+        assert fake.env == ENV_NEW and fake.uploads == [ENV_NEW] and fake.writes() == [UPLOAD, REBOOT] and fake.restarts == 1
+        before, after = answer["before"]["dest"], answer["after"]["dest"]
+        assert (before["ip"], before["data_port"], before["persistent"]) == ("239.0.0.91", 8100, True)
+        assert {key: after[key] for key in WANTED} == WANTED
+        # What the file had is kept in the answer, and in a warning, which the host's record has.
+        assert before["file"] == {"ip": "239.0.0.91", "data_port": "8100", "message_port": "8010", "status_port": "8010",
+                                  "lines": ["UDP_IP=239.0.0.91", "UDP_PORT_DATA=8100", "UDP_PORT_MESSAGE=8010", "UDP_PORT_STATUS=8010"],
+                                  "bytes": len(ENV), "sha256": hashlib.sha256(ENV).hexdigest()}
+        assert said_what_it_had(answer)
+        assert fake.max_open == 1 and answer["sessions"]["max_concurrent"] == 1
+        assert all(path.startswith("/command/?get_") for path in fake.requests)
+        run(fake, "set-dest", "--ip", A, *DEST, expect="unchanged")
+        assert fake.writes() == [UPLOAD, REBOOT]
+
+
+def test_set_dest_puts_an_earlier_destination_back_as_the_host_does():
+    """metrolla-hostd's revert is set-dest with the address and data port read before, a multicast one here."""
+    even = ENV.replace(b"DATA=8100", b"DATA=8010")
+    with with_env(env=even, udp="8010,8010,8010,239.0.0.91") as fake:
+        answer, _ = run(fake, "set-dest", "--ip", A, "--dest-ip", "127.0.0.1", "--data-port", "9600", expect="set")
+        assert answer["changed"] == ["dest.ip", "dest.data_port", "dest.message_port", "dest.status_port"]
+        was = answer["before"]["dest"]
+        run(fake, "set-dest", "--ip", A, "--dest-ip", was["ip"], "--data-port", was["data_port"], expect="set")
+        assert fake.env == even and fake.udp == "8010,8010,8010,239.0.0.91" and fake.restarts == 2
+    with with_env() as fake:  # message and status ports other than the data port do not come back: the call does not name them
+        run(fake, "set-dest", "--ip", A, *DEST, expect="set")
+        run(fake, "set-dest", "--ip", A, "--dest-ip", "239.0.0.91", "--data-port", "8100", expect="set")
+        assert fake.udp == "8100,8100,8100,239.0.0.91"
+
+
+def test_set_dest_writes_nothing_without_the_time_for_a_restart(monkeypatch):
+    monkeypatch.setattr(sensor_tool, "RESTART", 80.0)
+    with with_env() as fake:
+        run(fake, "set-dest", "--ip", A, *DEST, "--dry-run", expect="changes")
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, expect="refused", verify="60")
+        assert "nothing was sent" in answer["message"] and fake.writes() == [] and answer["reboot"] == "none"
+    with with_env(env=ENV_NEW, udp="8010,8010,8010,127.0.0.1") as fake:  # nothing to do needs no time
+        run(fake, "set-dest", "--ip", A, *DEST, expect="unchanged", verify="1")
+
+
+def test_set_dest_dry_run_reads_the_file_and_writes_nothing():
+    with with_env() as fake:
+        answer, status = run(fake, "set-dest", "--ip", A, *DEST, "--dry-run", expect="changes")
+        assert status == 2 and answer["changed"] == ["dest.ip", "dest.data_port"] and "restart it" in answer["message"]
+        assert answer["before"]["dest"]["file"]["ip"] == "239.0.0.91" and answer["reboot"] == "none"
+        assert fake.writes() == [] and fake.env == ENV
+
+
+def test_set_dest_needs_the_stopped_driver_also_to_read():
+    with with_env() as fake:
+        for extra in ([], ["--dry-run"]):
+            answer, _ = run(fake, "set-dest", "--ip", A, *DEST, *extra, expect="refused", stopped=False)
+            assert "--driver-stopped" in answer["message"]
+        assert fake.received == [] and fake.requests == []
+
+
+def test_set_dest_refuses_an_address_no_sensor_can_send_to():
+    with with_env() as fake:
+        for address in ("0.0.0.0", "0.1.2.3", "255.255.255.255", "240.0.0.1", A):
+            answer, _ = run(fake, "set-dest", "--ip", A, "--dest-ip", address, "--data-port", "8010", expect="refused")
+            assert "nothing was sent" in answer["message"]
+        assert fake.received == [] and fake.requests == []
+
+
+def test_set_dest_on_a_sensor_without_the_file_is_unsupported():
+    with FakeSeyond(A) as fake:  # it answers "Invalid command" to the download
+        for extra in ([], ["--dry-run"]):
+            answer, status = run(fake, "set-dest", "--ip", A, *DEST, *extra, expect="unsupported")
+            assert status == 3 and [u["setting"] for u in answer["unsupported"]] == ["dest"] and answer["changed"] == []
+            assert "Invalid command" in answer["unsupported"][0]["reason"]
+        assert fake.writes() == []
+    with with_env(env_fault="no-upload") as fake:
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, expect="unsupported")
+        assert fake.writes() == [UPLOAD] and fake.env == ENV and answer["changed"] == [] and answer["reboot"] == "none"
+
+
+def test_set_dest_with_nothing_there():
+    answer, status = run(FakeSeyond(A), "set-dest", "--ip", A, *DEST, expect="no-answer")
+    assert status == 1 and answer["reboot"] == "none"
+
+
+def test_set_dest_restarts_only_when_the_file_already_says_so():
+    with with_env(env=ENV_NEW) as fake:  # the file was written and the sensor not restarted since
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, "--dry-run", expect="changes")
+        assert "already says so" in answer["message"]
+        run(fake, "set-dest", "--ip", A, *DEST, expect="set")
+        assert fake.writes() == [REBOOT] and fake.uploads == []
+    with with_env(env=ENV_NEW, env_fault="boot-ignores") as fake:  # and nothing to put back when that does not help
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, expect="failed")
+        assert fake.writes() == [REBOOT] and "already had" in answer["message"] and answer["verified"] is False
+
+
+@pytest.mark.parametrize("fault", ["ignored", "damaged"])
+def test_a_file_the_sensor_did_not_keep_ends_without_a_restart(fault):
+    with with_env(env_fault=fault) as fake:
+        answer, status = run(fake, "set-dest", "--ip", A, *DEST, expect="failed")
+        assert status == 1 and "not restarted" in answer["message"] and answer["reboot"] == "none" and answer["verified"] is False
+        assert fake.env == ENV and fake.restarts == 0 and REBOOT not in fake.received
+        assert fake.uploads == ([ENV_NEW] if fault == "ignored" else [ENV_NEW, ENV])
+
+
+def test_a_damaged_file_that_cannot_be_put_back_is_said_with_what_it_had():
+    with with_env(env_fault="damaged-always") as fake:
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, expect="failed")
+        assert "could not be put back" in answer["message"] and said_what_it_had(answer) and fake.restarts == 0
+    with with_env(env_fault="unreadable") as fake:
+        answer, status = run(fake, "set-dest", "--ip", A, *DEST, expect="unverified")
+        assert status == 5 and said_what_it_had(answer) and fake.restarts == 0
+
+
+def test_a_missing_reply_to_the_upload_is_settled_by_reading_the_file():
+    with with_env(env_fault="no-reply") as fake:
+        run(fake, "set-dest", "--ip", A, *DEST, expect="set")
+        assert fake.uploads == [ENV_NEW]
+
+
+def test_a_download_with_a_wrong_checksum_writes_nothing():
+    with with_env(env_fault="bad-checksum") as fake:
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, expect="no-answer")
+        assert "wrong checksum" in answer["message"] and fake.writes() == []
+
+
+@pytest.mark.parametrize("says_uptime", [True, False])
+def test_a_sensor_that_comes_back_with_another_destination_gets_its_file_back(says_uptime):
+    with with_env(env_fault="boot-ignores", says_uptime=says_uptime) as fake:
+        answer, status = run(fake, "set-dest", "--ip", A, *DEST, expect="failed", verify="8")
+        assert status == 1 and "was put back" in answer["message"] and "restarted with it" in answer["message"]
+        assert fake.uploads == [ENV_NEW, ENV] and fake.env == ENV and fake.restarts == 2
+        assert fake.writes() == [UPLOAD, REBOOT, UPLOAD, REBOOT]
+        assert answer["after"]["dest"]["ip"] == "239.0.0.91" and answer["verified"] is False and answer["answers_at"] == A
+        # The host's own revert comes next, with the address and data port of before: nothing left to do.
+        answer, _ = run(fake, "set-dest", "--ip", A, "--dest-ip", "239.0.0.91", "--data-port", "8100", expect="unchanged")
+        assert len(fake.uploads) == 2 and any("(8010, 8010) are not the data port" in w for w in answer["warnings"])
+
+
+def test_a_file_that_cannot_be_put_back_after_the_restart_is_said():
+    with with_env(env_fault="boot-ignores-once-taken") as fake:
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, expect="failed")
+        assert "could not be put back" in answer["message"] and said_what_it_had(answer) and fake.restarts == 1
+
+
+def test_a_sensor_still_answering_before_it_goes_down_is_not_judged(monkeypatch):
+    """After `reboot 1` a sensor answers as before for a while: longer than SETTLE here. That is not
+    "it came back and says something else"."""
+    monkeypatch.setattr(sensor_tool, "SETTLE", 0.1)
+    with with_env() as fake:
+        monkeypatch.setattr(fake, "_later", lambda action: threading.Timer(0.8, action).start())
+        run(fake, "set-dest", "--ip", A, *DEST, expect="set", verify="6")
+        assert fake.uploads == [ENV_NEW] and fake.restarts == 1
+
+
+def test_a_sensor_that_does_not_come_back_or_does_not_restart_is_unverified():
+    with with_env(env_fault="stays-away") as fake:
+        answer, status = run(fake, "set-dest", "--ip", A, *DEST, expect="unverified", verify="1")
+        assert status == 5 and "does not answer" in answer["message"] and said_what_it_had(answer)
+        assert answer["after"] is None and answer["answers_at"] is None and answer["reboot"] == "sent"
+    with with_env(env_fault="no-restart") as fake:
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, expect="unverified", verify="1")
+        assert fake.uploads == [ENV_NEW] and answer["answers_at"] == A and "says 239.0.0.91" in answer["message"]
+
+
+def test_what_the_file_had_is_said_also_when_the_connection_is_lost_putting_it_back(monkeypatch):
+    with with_env(env_fault="boot-ignores") as fake:
+        send, sent = sensor_tool.Writer.put_pcs_env, []
+
+        def lost(writer, ip, content):
+            sent.append(content)
+            if len(sent) == 2:
+                writer.run.out["_wrote"] = True
+                raise sensor_tool.NoAnswer("no connection")
+            return send(writer, ip, content)
+        monkeypatch.setattr(sensor_tool.Writer, "put_pcs_env", lost)
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, expect="unverified")
+        assert sent == [ENV_NEW, ENV] and said_what_it_had(answer)
+
+
+def test_set_dest_says_that_a_restart_loses_the_host_clock():
+    with with_env(sources="host") as fake:
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, "--dry-run", expect="changes")
+        assert sensor_tool.HOST_CLOCK in answer["warnings"]
+
+
+@pytest.mark.parametrize("before, after", [
+    (b"UDP_IP=eth0\nUDP_PORT_DATA=8010\n", b"UDP_IP=127.0.0.1\nUDP_PORT_DATA=9000\nUDP_PORT_STATUS=9000\nUDP_PORT_MESSAGE=9000\n"),
+    # commented out (the sensor waits to be asked): the comment stays, and the line comes after it
+    (b"A=1\n# UDP_IP=172.168.1.255\nB=2\nUDP_PORT_DATA=1\nUDP_PORT_MESSAGE=2\nUDP_PORT_STATUS=3\n",
+     b"A=1\n# UDP_IP=172.168.1.255\nUDP_IP=127.0.0.1\nB=2\nUDP_PORT_DATA=9000\nUDP_PORT_MESSAGE=9000\nUDP_PORT_STATUS=9000\n"),
+    # line ends, indents, a comment behind a value, and a last line without its end stay as they are
+    (b"\r\n UDP_IP=eth0  # was here\r\nUDP_PORT_DATA=1\r\nUDP_PORT_MESSAGE=2\r\nUDP_PORT_STATUS=3",
+     b"\r\n UDP_IP=127.0.0.1  # was here\r\nUDP_PORT_DATA=9000\r\nUDP_PORT_MESSAGE=9000\r\nUDP_PORT_STATUS=9000"),
+    (b'X="caf\xe9"\nUDP_IP="1.2.3.4"\nUDP_PORT_DATA=1\nUDP_PORT_MESSAGE=2\n#UDP_PORT_STATUS_LOCAL=8009\nUDP_PORT_STATUS=3\n',
+     b'X="caf\xe9"\nUDP_IP=127.0.0.1\nUDP_PORT_DATA=9000\nUDP_PORT_MESSAGE=9000\n#UDP_PORT_STATUS_LOCAL=8009\nUDP_PORT_STATUS=9000\n'),
+])
+def test_only_the_destination_lines_of_the_file_change(before, after):
+    wanted = {"ip": "127.0.0.1", "data_port": 9000, "message_port": 9000, "status_port": 9000}
+    edited = sensor_tool.edit_pcs_env(before, wanted)
+    assert sorted(edited.splitlines()) == sorted(after.splitlines()) and edited.replace(b"\r\n", b"").count(b"\r") == 0
+    kept = [line for line in before.splitlines(keepends=True) if b"UDP_IP=" not in line and b"UDP_PORT_" not in line]
+    assert [line for line in edited.splitlines(keepends=True) if b"UDP_IP=" not in line and b"UDP_PORT_" not in line] == kept
+    found = sensor_tool.parse_pcs_env(edited)
+    assert {name: found[name] for name in wanted} == {name: str(value) for name, value in wanted.items()}
+    assert sensor_tool.edit_pcs_env(edited, wanted) == edited
+
+
+@pytest.mark.parametrize("env", [b"", b"A=1\n", b"UDP_IP=1.2.3.4\nUDP_IP=1.2.3.5\nUDP_PORT_DATA=1\n", b"UDP_IP = 1.2.3.4\n", b"UDP_IP=\n",
+                                 b"UDP_IP=$(cat /x)\n", b"\0UDP_IP=1.2.3.4\n"])
+def test_a_file_that_is_not_understood_is_left_alone(env):
+    with with_env(env=env) as fake:
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, expect="refused")
+        assert "nothing was written" in answer["message"] and fake.writes() == [] and fake.env == env
+
+
+def test_set_dest_has_time_for_its_restart():
+    """180 s unless given: the interface's 60 s is shorter than some of the restarts seen (49-77 s)."""
+    words = ["--ip", A, "--driver-stopped"]
+    parse = lambda *argv: sensor_tool.parse_arguments(list(argv), sensor_tool.own_defaults).verify_timeout
+    assert parse("set-dest", *words, *DEST) == 180 and parse("set-dest", *words, *DEST, "--verify-timeout", "120") == 120
+    assert parse("set-net", *words, *NET) == 60
 
 
 # --- set-ptp ----------------------------------------------------------------------------------------
@@ -727,6 +961,20 @@ def test_the_sdk_still_says_what_the_tool_cites():
         assert sensor_tool.TIME_SOURCES[value] == name.lower()
     manager = sdk("src/utils/net_manager.cpp")
     assert "buffer[slen] = '\\n';" in manager and "if (reply[i] == '\\n' && reply[i+1] == '\\n')" in manager
+
+
+def test_the_sdk_still_has_the_file_transfer_the_tool_speaks():
+    net = sdk("src/utils/net_manager.cpp")
+    receive, send = net[net.index("NetManager::recv_length_buffer("):net.index("NetManager::send_file(")], net[net.index("NetManager::send_file("):]
+    for fact in ("len = ntohl(len);", "recv_full_buffer(fd, buff, len, 0)", "sizeof(md5_result_str_remote)"):
+        assert fact in receive, fact
+    steps = ["send_command_with_fd_v_(fd, NULL, &len, cmd_fmt, valist)", "&total_size_nl", "sendfile(fd, file_fd", "sizeof(md5_result_str.str));", "&ack_len", "total_size != ack_len"]
+    assert [send.index(step) for step in steps] == sorted(send.index(step) for step in steps), "command, length, file, checksum, then the reply"
+    assert "char str[33];" in sdk("src/utils/md5.h")
+    reading = sdk("src/sdk_client/stage_client_read.cpp")
+    assert all(f"ports[{i}] = lidar_->udp_ip_ports_.ports[{i}];" in reading for i in range(3)) and "read_udp_(ports[i]," in reading
+    script = sdk("apps/tools/check_net/check_net.sh")
+    assert "download_internal_file PCS_ENV" in script and "upload_internal_file PCS_ENV" in script and "UDP_IP=" in script
 
 
 def test_the_vendor_tool_still_has_what_set_network_was_taken_from():

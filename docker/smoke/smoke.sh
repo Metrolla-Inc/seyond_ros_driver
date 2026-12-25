@@ -21,8 +21,8 @@
 #      container is still running afterwards. A pcapng is refused. Then compact
 #      (sphere) data, as a real Robin-W sends, with its angle table (RECORDING_METADATA): clouds in the
 #      table's field of view and no "Compact Table failed" line; without the table it is refused.
-#   6. sensor-tool: in the image, run with the host's options; a usage error and set-dest
-#      (unsupported on a Seyond) each print one JSON object. Nothing is contacted.
+#   6. sensor-tool: in the image, run with the host's options; a usage error, and a
+#      set-dest without --driver-stopped (refused), each print one JSON object. Nothing is contacted.
 set -euo pipefail
 
 IMAGE=${1:?usage: smoke.sh IMAGE [OLD_IMAGE]}
@@ -346,7 +346,7 @@ expect "the refusal is one line naming the angle table and sensor-tool get-hv-ta
 # ---------------------------------------------------------------------------------------------
 echo "== 6. sensor-tool is in the image and answers as the host runs it"
 # The host's own options (metrolla-edge, sensor.program). Neither run contacts anything: a usage
-# error, and set-dest, which a Seyond cannot do. Each must print its one JSON object.
+# error, and a write without --driver-stopped, which is refused. Each must print its one JSON object.
 TOOL_RUN=(docker run --rm --network host --read-only --cap-drop ALL --security-opt no-new-privileges:true
           --user 65534:65534 --pids-limit 64 --memory 256m --tmpfs /tmp:size=8m --entrypoint sensor-tool "$IMAGE")
 tool_answer() {  # EXIT COMMAND OUTCOME ARGS...: the tool exits EXIT and says OUTCOME
@@ -364,8 +364,8 @@ assert answer["sessions"] == {"command": 0, "http": 0, "max_concurrent": 0}, ans
 ' "$out" "$command" "$outcome" "$want"
 }
 expect "sensor-tool: a usage error is one JSON object, exit 1" tool_answer 1 probe refused
-expect "sensor-tool: set-dest is unsupported, exit 3, nothing contacted" \
-    tool_answer 3 set-dest unsupported --ip 192.0.2.10 --dest-ip 192.0.2.1 --data-port 8010 --driver-stopped
+expect "sensor-tool: set-dest without --driver-stopped is refused, exit 1, nothing contacted" \
+    tool_answer 1 set-dest refused --ip 192.0.2.10 --dest-ip 192.0.2.1 --data-port 8010
 
 if [[ $FAILED != 0 ]]; then
     echo "== contract driver log"; cat "$WORK/driver.log"

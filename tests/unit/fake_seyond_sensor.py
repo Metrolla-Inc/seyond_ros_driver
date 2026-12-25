@@ -15,11 +15,25 @@ the command connections. `apply` says what the fake does with an accepted `set_n
 "live" (it answers at the new address at once), "restart" (it stores it, reports it in
 get_network, and takes it at `reboot 1`), "never" (it acknowledges and keeps everything),
 "vanish" (it answers nowhere afterwards).
+
+`env` is the file PCS_ENV (None: the sensor does not know the file commands): `download_internal_file
+PCS_ENV` and `upload_internal_file PCS_ENV` with the framing of the SDK's net_manager.cpp:463-680, which
+the maker's own tool was seen to speak with this same code. With a file, `reboot 1` is a restart: for a
+moment the sensor still answers as before, then not at all for `downtime` seconds, then with its
+`up_time` begun again and the destination of its file. `env_fault` is what goes wrong with it:
+"no-upload" (it knows only the download), "ignored" (it says it took the file and keeps its own),
+"damaged" (it stores something else, once), "damaged-always", "no-reply" (it takes the file and says
+nothing), "bad-checksum" (of a download), "unreadable" (no download after an upload), "boot-ignores"
+(it restarts and sends where it did before), "boot-ignores-once-taken" (the same, and the file it had cannot be put back),
+"no-restart" (`reboot 1` does nothing), "stays-away" (it does not come back). `uploads` is every file
+received.
 """
 
 from __future__ import annotations
 
+import hashlib
 import socket
+import struct
 import threading
 import time
 
@@ -44,7 +58,8 @@ class FakeSeyond:
                  automotive: int | None = 1, stamping: int | None = 1, time_config: int = 0, network_reply: str = "labelled",
                  numbers: bool = True, strings: bool = True, apply: str = "live", takes_time: bool = True, reboots: bool = True,
                  udp: str = "8010,8010,8010,127.0.0.1", on_set_network=None, sources: str | None = None,
-                 ntp_answers: bool = True, table: bytes | None = None) -> None:
+                 ntp_answers: bool = True, table: bytes | None = None, env: bytes | None = None,
+                 env_fault: str | None = None, downtime: float = 0.3, says_uptime: bool = True) -> None:
         self.ip, self.serial, self.model, self.firmware = ip, serial, model, firmware
         self.command_port, self.http_port = ports or free_ports()
         self.live = {"ip": ip, "netmask": netmask, "gateway": gateway or "0.0.0.0"}
@@ -58,6 +73,9 @@ class FakeSeyond:
         self.numbers, self.strings, self.apply, self.takes_time, self.reboots = numbers, strings, apply, takes_time, reboots
         self.on_set_network = on_set_network
         self.table = table
+        self.env, self.env_fault, self.downtime, self.says_uptime = env, env_fault, downtime, says_uptime
+        self.uploads: list = []
+        self.restarts, self.booted = 0, time.monotonic() - 1000
         self.received: list = []
         self.requests: list = []
         self.connections = self.open_now = self.max_open = 0
@@ -141,26 +159,71 @@ class FakeSeyond:
         counted = True
         try:
             data = b""
-            while not data.endswith(b"\n"):
+            while b"\n" not in data:
                 chunk = connection.recv(4096)
                 if not chunk:
                     return
                 data += chunk
-            text = data.decode().strip()
+            line, _, rest = data.partition(b"\n")
+            text = line.decode().strip()
             self.received.append(text)
-            reply, after = self._reply(text)
+            if self.env is not None and text.endswith("load_internal_file PCS_ENV"):
+                after, answer = None, self._file(connection, text.startswith("up"), rest)
+            else:
+                assert rest == b"", "one command per connection"
+                reply, after = self._reply(text)
+                answer = reply.encode() + b"\n\n"
             # The reply ends the connection: for the count it is closed now. The tool may open its
             # next connection as soon as it has the reply, before this thread runs again.
             with self._lock:
                 self.open_now -= 1
             counted = False
-            connection.sendall(reply.encode() + b"\n\n")
+            connection.sendall(answer)
         finally:
             if counted:
                 with self._lock:
                     self.open_now -= 1
         if after is not None:
             self._later(after)
+
+    def _file(self, connection: socket.socket, upload: bool, data: bytes) -> bytes:
+        """The answer to a file command: net_manager.cpp:463-534 (download), :536-680 (upload)."""
+        if not upload:
+            if self.env_fault == "unreadable" and self.uploads:
+                return b""
+            checksum = hashlib.md5(self.env + (b"x" if self.env_fault == "bad-checksum" else b"")).hexdigest().encode()
+            return struct.pack(">I", len(self.env)) + self.env + checksum + b"\0"
+        if self.env_fault == "no-upload":
+            return b"Invalid command\n\n"
+        while len(data) < 4 or len(data) < 4 + struct.unpack(">I", data[:4])[0] + 33:
+            chunk = connection.recv(4096)
+            if not chunk:
+                return b""
+            data += chunk
+        size = struct.unpack(">I", data[:4])[0]
+        content, checksum = data[4:4 + size], data[4 + size:]
+        assert checksum == hashlib.md5(content).hexdigest().encode() + b"\0", "length, file, checksum, and nothing else"
+        self.uploads.append(content)
+        stuck = self.env_fault == "boot-ignores-once-taken" and len(self.uploads) > 1
+        if self.env_fault == "damaged-always" or self.env_fault == "damaged" and len(self.uploads) == 1:
+            self.env = content[:-3]
+        elif self.env_fault != "ignored" and not stuck:
+            self.env = content
+        return b"" if self.env_fault == "no-reply" else data[:4]
+
+    def _restart(self) -> None:
+        self.stop()
+        self.restarts += 1
+        if self.env_fault == "stays-away":
+            return
+        time.sleep(self.downtime)
+        values = dict(line.split("=", 1) for line in self.env.decode().split() if "=" in line and not line.startswith("#"))
+        address = values.get("UDP_IP", "")
+        if self.env_fault not in ("boot-ignores", "boot-ignores-once-taken"):
+            self.udp = ",".join([*(values.get(f"UDP_PORT_{key}", "0") for key in ("DATA", "MESSAGE", "STATUS")),
+                                 address if address[:1].isdigit() else "0.0.0.0"])
+        self.booted = time.monotonic()
+        self._listen()
 
     def _reply(self, text: str) -> tuple:
         words = text.split()
@@ -172,7 +235,8 @@ class FakeSeyond:
         if text == "get_status":
             if self.sources:
                 self.time_config = 1 if self.time["ptp_en"] else 4 if self.time["ntp_en"] else 0
-            return (f"time_config={self.time_config} up_time=1a2b err=0x0 stream_status=1 stream_count=0 "
+            up = f"{int((time.monotonic() - self.booted) * 1000):x}" if self.env is not None else "1a2b"
+            return (f"time_config={self.time_config} {'up_time=' + up if self.says_uptime else ''} err=0x0 stream_status=1 stream_count=0 "
                     "data_sent=0 count1=1 count2=0 count3=0"), None
         if words[:2] == ["set_i_config", "time"] and len(words) == 4 and words[2] in self.time:
             if words[2] == "ntp_server":  # a text value: quoted, or refused as the real ones do
@@ -189,6 +253,8 @@ class FakeSeyond:
             return self._set_network(*(".".join(numbers[i:i + 4]) for i in (0, 4, 8)))
         if words[:1] == ["set_network"] and len(words) == 4 and self.strings:
             return self._set_network(words[1], words[2], "0.0.0.0" if words[3] == "0" else words[3])
+        if text == "reboot 1" and self.env is not None:
+            return "reboot", (None if self.env_fault == "no-restart" else self._restart)
         if text == "reboot 1":
             return "reboot", (self._move if self.reboots and self.stored != self.live else None)
         return "Invalid command", None
@@ -254,4 +320,4 @@ class FakeSeyond:
 
     def writes(self) -> list:
         """The commands received that change a sensor."""
-        return [text for text in self.received if not text.startswith("get_")]
+        return [text for text in self.received if not text.startswith(("get_", "download_internal_file"))]

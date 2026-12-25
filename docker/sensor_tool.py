@@ -40,6 +40,7 @@ Two channels. Paths are from this repository's root; SDK = src/seyond_lidar_ros/
   `[section]` and `key = value` lines), `get_status` (:18-34 and :437-450; `time_config=` is
   enum InnoTimeSyncConfig, SDK src/sdk_common/inno_lidar_packet.h:88-95), `get_network`.
   Written: `set_i_config time <key> <value>` (:88-99), `set_network`, `reboot 1` (:101-104).
+  One file is read and written on the same port, with another framing: PCS_ENV (set-dest, below).
 
 What each command does:
 
@@ -68,15 +69,32 @@ What each command does:
   addresses: the new values at the new address are `set`; the new values stored while the sensor
   still answers at the old address are followed by `reboot 1` (unless `--no-reboot`: then
   `unverified`, `reboot: needed`); the old values still reported are `failed`.
-- **set-dest**: **not possible**, always `unsupported` (exit 3), nothing is sent and no connection
-  is opened. A Seyond has no destination that is kept: the driver asks for the stream at each
-  start (`set_udp_ports_ip=<port>,<port>,<port>` over HTTP, SDK
-  src/sdk_client/lidar_client_communication.cpp:287-292, called from
-  src/sdk_client/lidar_client.cpp:927-966 `get_set_udp_ports_ip`) and the sensor sends to the
-  host that asked: the call carries ports and no address. What `get_udp_ports_ip` says now is
-  reported by get-net under `dest`; `persistent` is true for a multicast destination, which the
-  sensor keeps in its PCS_ENV file (a real Robin E1X, 9 Dec 2026: `set_udp_ports_ip` answered 200
-  and changed nothing; the maker's tool changed PCS_ENV and a restart applied it).
+- **set-dest**: the sensor keeps its destination in its internal file PCS_ENV, one `KEY=value` a line:
+  `UDP_IP` (an address; `eth0` is broadcast; commented out, the sensor sends to nobody until a driver
+  asks) and `UDP_PORT_DATA`, `UDP_PORT_MESSAGE`, `UDP_PORT_STATUS`; read at power-on (Seyond, Robin W1G
+  user manual V2.2, page 13, and Falcon Prime user manual V1.0.2, page 39). The driver's own request
+  (`set_udp_ports_ip=<port>,<port>,<port>`, SDK src/sdk_client/lidar_client_communication.cpp:287-292)
+  carries no address, and on a real Robin E1X it answered 200 and changed nothing (9 Dec 2026); the
+  maker's tool changed PCS_ENV and a restart applied it. This tool does what that tool and SDK
+  apps/tools/check_net/check_net.sh:551-700 do, on TCP 8002:
+  `download_internal_file PCS_ENV`, answered by a 4-byte big-endian length, the file, and its MD5 as 32
+  hex digits and a NUL (SDK src/utils/net_manager.cpp:463-534, src/utils/md5.h:41); and
+  `upload_internal_file PCS_ENV` followed by the same three, answered by the length (:536-680). Both were
+  also seen on the wire from the maker's binary, against a fake.
+  The file is read and kept; the address and the three ports are changed (all three to --data-port, as
+  the driver's request has them: the driver opens each port the sensor names, SDK
+  src/sdk_client/stage_client_read.cpp:859-896, and two sensors of one unit must not share one; so
+  setting an earlier address and data port again does not bring back message and status ports that
+  were other than the data port), every other byte stays; it is sent, read back, and only when it is exactly
+  what was sent comes `reboot 1`. `set` means: the sensor restarted (its `up_time` began again), says the
+  new destination in `get_udp_ports_ip`, and still has the file. When it comes back and says something
+  else, the file it had is put back and it is restarted again (`failed`). When it does not come back in
+  time: `unverified`. The lines it had are in the answer, `before.dest.file.lines`. `unchanged` needs both
+  the file and what the sensor says now to have the address and data port asked for (other message and
+  status ports alone are left, with a warning); when only the file has them, it is only restarted.
+  A sensor that does not know the command: `unsupported`, nothing written. --verify-timeout is one
+  limit for all of it (180 s unless given; under 80 s nothing is written: a restart takes 49-77 s). **This command has not been run
+  against a real sensor**; the steps were done by hand with the maker's tool on a Robin E1X.
 - **set-ptp**: the two `[time]` keys the fleet's PTP service sets (Metrolla-Inc/
   core_system_containers at 9067b4a, fs/usr/sbin/run_ptp4l.sh:190-255): `ptp_automotive 0`
   (1 is gPTP, 802.1AS: the sensor then sends no PTP to a 1588 end-to-end grandmaster) and
@@ -121,7 +139,7 @@ says so in `warnings` whenever the source is, or is to be, the host.
 
 The rules of the interface, each with a test in tests/unit/test_sensor_tool.py: reading (`Reader`)
 is separate from writing (`Writer`), and the reader refuses any text that is not one of its three
-read commands; every write needs `--driver-stopped`; a set command reads first, changes only what
+read commands, and any file but PCS_ENV; every write needs `--driver-stopped`; a set command reads first, changes only what
 differs, reads back, and is idempotent; never two control connections at once; what cannot be set
 is said (`unsupported`).
 """
@@ -429,6 +447,13 @@ HOST_CLOCK = ("the host source loses the sensor's time at every restart: its clo
 TIME_STAMPING = {"h": 1, "w": 0, "l": 0}
 # run_ptp4l.sh:171-173, :180-183: what each model takes the time on the wire to be
 TIMESCALE = {"h": "UTC", "w": "TAI", "l": "TAI"}
+# The sensor's file with its stream destination, and the two commands for it (net_manager.cpp:463-680)
+FILE_READ, FILE_WRITE = "download_internal_file PCS_ENV", "upload_internal_file PCS_ENV"
+FILE_MAX = 65536  # bytes; the manuals' files are under 1 kB. A text reply read as a length is far above it
+DEST_KEYS = {"ip": "UDP_IP", "data_port": "UDP_PORT_DATA", "message_port": "UDP_PORT_MESSAGE", "status_port": "UDP_PORT_STATUS"}
+DEST_TIMEOUT = 180.0  # set-dest's own --verify-timeout: one restart (49-77 s), and one more to put the file back
+RESTART = 80.0  # seconds: set-dest sends nothing with less time than one restart may take (49-77 s seen)
+SETTLE = 10.0  # seconds a restarted sensor may say another destination before that is taken as its answer
 INVALID = "Invalid command"  # the reply handle_set_network looks for (innovusion_lidar_util, 0x1fddd)
 POLL_TIMEOUT = 2.0  # seconds one read may take while a change is awaited
 _QUAD = r"(?<![\d.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?![\d.])"
@@ -463,10 +488,50 @@ def _exchange(run: "Run", ip: str, text: str, wait: float) -> str:
     return data.decode("utf-8", "replace").strip()
 
 
+class NoFile(Exception):
+    """The sensor answered a file command with something else than the file."""
+
+
+def _transfer(run: "Run", ip: str, parts: tuple, wait: float, enough) -> bytes:
+    """One file command on TCP 8002: connect, send `parts` one after the other as the maker's tool
+    does, read until `enough(data)` or the sensor closes, close. Used only by Reader.pcs_env and
+    Writer.put_pcs_env, which decide what is sent."""
+    run.sessions.opening("command")
+    try:
+        sock = socket.create_connection((ip, PORTS["command"]), timeout=max(wait, 0.2))
+    except OSError as exc:
+        run.sessions.not_opened("command")
+        raise NoAnswer(f"no connection to {ip}, TCP port {PORTS['command']} ({exc.strerror or exc})") from None
+    data, limit = b"", time.monotonic() + 2 * max(wait, 0.2)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            for part in parts:
+                sock.sendall(part)
+        except OSError:
+            pass  # a sensor that refuses the command may answer and close before it has all of it: read what it said
+        while not enough(data) and time.monotonic() < limit:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        pass  # what came is judged by the caller
+    finally:
+        sock.close()
+        run.sessions.closed("command")
+    return data
+
+
+def _md5(data: bytes) -> bytes:
+    """The checksum the protocol has: 32 hex digits and a NUL (md5.h:41)."""
+    return hashlib.md5(data, usedforsecurity=False).hexdigest().encode() + b"\0"
+
+
 class Reader:
-    """Everything that reads a sensor. It can send three commands on TCP 8002, all reads, and HTTP
-    GETs of five text `get_` names and the angle table; anything else is refused here, before a
-    connection is opened."""
+    """Everything that reads a sensor. It can send three commands on TCP 8002, all reads, ask there for
+    the one file PCS_ENV, and send HTTP GETs of five text `get_` names and the angle table; anything
+    else is refused here, before a connection is opened."""
 
     def __init__(self, run: "Run") -> None:
         self.run = run
@@ -523,6 +588,28 @@ class Reader:
         self.run.need_stopped(f"{text.split()[0]} uses the sensor's command port (TCP {PORTS['command']}), a control session, which")
         return _exchange(self.run, ip, text, wait or self.run.args.timeout)
 
+    def pcs_env(self, ip: str, wait: float = 0.0) -> bytes:
+        """The bytes of the sensor's file PCS_ENV, with its checksum checked. NoAnswer when nothing or
+        only a part came, NoFile when the sensor answered with something else."""
+        self.run.need_stopped(f"{FILE_READ.split()[0]} uses the sensor's command port (TCP {PORTS['command']}), a control session, which")
+
+        def size(data: bytes) -> int:
+            return struct.unpack(">I", data[:4])[0]
+
+        def enough(data: bytes) -> bool:  # an oversized "length" is text: read on to its empty line
+            if len(data) < 4:
+                return False
+            return len(data) >= 4 + size(data) + 33 if size(data) <= FILE_MAX else b"\n\n" in data or len(data) >= 4096
+        data = _transfer(self.run, ip, (FILE_READ.encode() + b"\n",), wait or self.run.args.timeout, enough)
+        if len(data) >= 4 and size(data) > FILE_MAX:
+            raise NoFile(f"it answers {data[:60].decode('utf-8', 'replace').strip()!r} to {FILE_READ}")
+        if len(data) < 4 or len(data) < 4 + size(data) + 33:
+            raise NoAnswer(f"no whole answer from {ip}, TCP port {PORTS['command']}, to {FILE_READ} ({len(data)} bytes came)")
+        content, checksum = data[4:4 + size(data)], data[4 + size(data):4 + size(data) + 33]
+        if checksum != _md5(content):
+            raise NoAnswer(f"the file PCS_ENV came from {ip} with a wrong checksum")
+        return content
+
 
 class Writer:
     """Everything that changes a sensor. Made only in a run that writes with the driver stopped."""
@@ -559,6 +646,15 @@ class Writer:
             reply = self.command(ip, f"set_network {new_ip} {mask} {'0' if gateway == '0.0.0.0' else gateway}")
         self.reply = reply
         return INVALID not in reply
+
+    def put_pcs_env(self, ip: str, content: bytes) -> bytes:
+        """Send the file PCS_ENV as the maker's tool does (net_manager.cpp:536-680). Returns the reply, which
+        is the length sent when the sensor took it. The file is read back by the caller either way."""
+        if not 0 < len(content) <= FILE_MAX:
+            raise RuntimeError(f"a PCS_ENV of {len(content)} bytes is not one this tool writes")
+        self.run.out["_wrote"] = True
+        parts = (FILE_WRITE.encode() + b"\n", struct.pack(">I", len(content)), content, _md5(content))
+        return _transfer(self.run, ip, parts, max(self.run.args.timeout, 2.0), lambda data: len(data) >= 4)
 
     def reboot(self, ip: str) -> None:
         """`reboot 1` (lidar_communication.cpp:101-104, set_reboot)."""
@@ -699,17 +795,16 @@ def source_of(config: dict):
     return on[0] if len(on) == 1 else "host" if not on else None
 
 
-def read_dest(reader: Reader, ip: str, state: dict) -> None:
+def read_dest(reader: Reader, ip: str, state: dict, wait: float = 0.0) -> None:
     """Where the sensor sends now, as `get_udp_ports_ip` says: data, message and status port, then
     the address (lidar_client_communication.cpp:235-237).
 
     `persistent`: True for a multicast address. The driver's own request carries ports and no address
     and makes the sensor send to the host that asked (unicast), so a multicast destination is one the
     sensor keeps: on a real Robin E1X (9 Dec 2026) it is the UDP_IP and UDP_PORT_* lines of its
-    internal file PCS_ENV, which only the maker's tool changes (download/upload_internal_file, then
-    a restart), and the driver's request does not change it. False otherwise: what a unicast
-    destination came from is not known here."""
-    parts = [part.strip() for part in (reader.http(ip, "udp_ports_ip") or "").split(",")]
+    internal file PCS_ENV, which set-dest changes and the driver's request does not. False otherwise:
+    what a unicast destination came from is not known here (get-net does not read the file)."""
+    parts = [part.strip() for part in (reader.http(ip, "udp_ports_ip", wait) or "").split(",")]
     dest = state["dest"]
     dest["persistent"] = False
     if len(parts) >= 4 and all(part.isdigit() for part in parts[:3]):
@@ -729,7 +824,7 @@ def state_of(run: Run, reader: Reader, ip: str, parts: tuple, wait: float = 0.0)
     if "ptp" in parts:
         read_ptp(run, reader, ip, state, wait)
     if "dest" in parts:
-        read_dest(reader, ip, state)
+        read_dest(reader, ip, state, wait)
     return state
 
 
@@ -757,12 +852,218 @@ def get_net(run: Run) -> None:
     raise Stop("reported", f"the settings of the Seyond at {ip}")
 
 
+def _dest_line(key: str) -> "re.Pattern":
+    """One line of PCS_ENV that sets `key`: indent, KEY=, the value, and nothing else but a comment."""
+    return re.compile(rb"([ \t]*" + key.encode() + rb"=)([^\s#]*)([ \t]*(?:[ \t]#[^\r\n]*)?\r?\n?)")
+
+
+def parse_pcs_env(content: bytes) -> dict:
+    """What PCS_ENV says of the destination: the text of each value (None: no such line, or only a
+    commented one), and the lines themselves. Refused when it is not understood: no destination
+    line at all, a key set twice, or a value that is not one word."""
+    lines = content.splitlines(keepends=True) if b"\0" not in content else []
+    found = {name: None for name in DEST_KEYS}
+    said = []
+    for line in lines:
+        for name, key in DEST_KEYS.items():
+            if re.match(rb"[ \t]*(#[# \t]*)?" + key.encode() + rb"[ \t]*=", line):
+                said.append(line.strip().decode("utf-8", "replace")[:120])
+                if line.lstrip().startswith(b"#"):
+                    continue
+                match = _dest_line(key).fullmatch(line)
+                if match is None or not match.group(2) or found[name] is not None:
+                    raise Stop("refused", f"the sensor's file PCS_ENV is not understood at {said[-1]!r}; nothing was written")
+                found[name] = match.group(2).decode("utf-8", "replace")[:120]
+    if not said:
+        raise Stop("refused", f"the sensor's file PCS_ENV ({len(content)} bytes) has no line for its destination (UDP_IP, "
+                   "UDP_PORT_DATA); nothing was written")
+    return {**found, "lines": said[:12], "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+
+
+def edit_pcs_env(content: bytes, wanted: dict) -> bytes:
+    """`content` with the values of `wanted`, every other byte as it was. A key with no line of its own
+    gets one after its commented line, or after the last destination line."""
+    lines = content.splitlines(keepends=True)
+    for name, key in DEST_KEYS.items():
+        value = str(wanted[name]).encode()
+        pattern, places = _dest_line(key), []
+        for index, line in enumerate(lines):
+            match = pattern.fullmatch(line)
+            if match is not None:
+                lines[index] = match.group(1) + value + match.group(3)
+                break
+            if re.match(rb"[ \t]*#[# \t]*" + key.encode() + rb"[ \t]*=", line):
+                places.append((1, index))
+            elif re.match(rb"[ \t]*(#[# \t]*)?UDP_(IP|PORT_[A-Z_]+)[ \t]*=", line):
+                places.append((0, index))
+        else:
+            index = max(places)[1]
+            end = b"\r\n" if lines[index].endswith(b"\r\n") else b"\n"
+            if not lines[index].endswith(b"\n"):
+                lines[index] += end
+            lines.insert(index + 1, key.encode() + b"=" + value + end)
+    return b"".join(lines)
+
+
+def uptime(reader: Reader, ip: str, wait: float = 0.0):
+    """`up_time=` of get_status, a hexadecimal number (lidar_communication.cpp:21), or None. Only
+    compared with another one: a smaller one later is a restart."""
+    found = re.search(r"up_time=([0-9a-fA-F]+)", reader.command(ip, "get_status", wait))
+    return int(found.group(1), 16) if found else None
+
+
+def check_destination(dest_ip: str, sensor_ip: str) -> None:
+    address = ipaddress.IPv4Address(dest_ip)
+    if address.is_loopback and ALLOW_LOOPBACK and dest_ip != sensor_ip:
+        return
+    if dest_ip.startswith("0.") or address.is_loopback or address.is_reserved or dest_ip == sensor_ip:
+        raise Stop("refused", f"{dest_ip} is not an address a sensor can send to; nothing was sent")
+
+
+def file_now(reader: Reader, ip: str, wait: float = 0.0):
+    """PCS_ENV read back after a write, three tries: its bytes, or None."""
+    for left in (2, 1, 0):
+        try:
+            return reader.pcs_env(ip, wait)
+        except (NoAnswer, NoFile):
+            if left:
+                time.sleep(PAUSE)
+    return None
+
+
+def after_restart(run: Run, reader: Reader, serial: str, up, deadline: float, good):
+    """Watch a sensor that was told to restart: (the state it answers with or None, whether it
+    restarted, whether `good(state)` held; None when the deadline came first). It still answers for a
+    moment after `reboot 1`, with what it had: nothing is judged before the restart is seen, by an
+    `up_time` smaller than `up` or, without one, by a time without an answer."""
+    ip, missed, restarted, wrong_since = run.args.ip, False, False, None
+    while True:
+        state, fine = None, False
+        try:
+            who = identify(reader, ip, POLL_TIMEOUT)
+            if who["serial"] != serial:
+                raise Stop("failed", f"another sensor answers at {ip} (serial number {who['serial']}, not {serial}) after the restart")
+            now = uptime(reader, ip, POLL_TIMEOUT)
+            state = state_of(run, reader, ip, ("ptp", "dest"), POLL_TIMEOUT)
+            restarted = restarted or (now < up if None not in (now, up) else missed)
+            fine = good(state)
+        except NoAnswer:
+            state, missed, wrong_since = None, True, None
+        if state is not None and restarted:
+            if fine:
+                return state, True, True
+            wrong_since = wrong_since or time.monotonic()
+            if time.monotonic() - wrong_since >= SETTLE:
+                return state, True, False
+        if time.monotonic() + PAUSE > deadline:
+            return state, restarted, True if fine else None
+        time.sleep(PAUSE)
+
+
 def set_dest(run: Run) -> None:
-    run.out["wanted"] = {"dest": {"ip": run.args.dest_ip, "data_port": run.args.data_port}}
-    whole(run, "dest", [("dest", "a Seyond keeps no destination this tool can set: the driver asks for the stream at each start and "
-                                 "the sensor sends to the host that asked, on the port the driver named (its data_port); a "
-                                 "destination the sensor keeps (a multicast one: get-net says persistent) is in its PCS_ENV file, "
-                                 "which only the maker's tool changes (upload_internal_file PCS_ENV, then a restart)")])
+    """The destination in the sensor's file PCS_ENV: read, keep, change, send, read back, restart,
+    verify; and put back what was there when the sensor does not say what was asked for."""
+    args, out, ip = run.args, run.out, run.args.ip
+    deadline = time.monotonic() + args.verify_timeout  # one limit for the whole run: the host stops it soon after
+    wanted = {"ip": args.dest_ip, "data_port": args.data_port, "message_port": args.data_port, "status_port": args.data_port}
+    out["wanted"] = {"dest": wanted}
+    check_destination(args.dest_ip, ip)
+    run.need_stopped(f"reading a Seyond's destination uses its command port (TCP {PORTS['command']}), a control session, which")
+    reader = Reader(run)
+    out["identity"] = identity = identify(reader, ip)
+    state = state_of(run, reader, ip, ("ptp", "dest"))
+    out["before"] = public(state)
+    try:
+        original = reader.pcs_env(ip)
+    except NoFile as exc:
+        whole(run, "dest", [("dest", f"the sensor does not give its file PCS_ENV, where a Seyond keeps its destination: {exc}")])
+    state["dest"]["file"] = kept = parse_pcs_env(original)
+    out["before"] = public(state)
+    in_file = [name for name in wanted if kept[name] != str(wanted[name])]
+    out["changed"] = [f"dest.{name}" for name in wanted if name in in_file or state["dest"].get(name) != wanted[name]]
+    if not {"dest.ip", "dest.data_port"} & set(out["changed"]):  # what was asked for; the other two ports alone are no reason to restart
+        out["changed"], out["after"], out["verified"], out["answers_at"] = [], public(state), True, ip
+        if in_file:
+            run.warn(f"the sensor's message and status ports ({kept['message_port']}, {kept['status_port']}) are not the data port; they are left as they are")
+        raise Stop("unchanged", "dest is already as asked, in the sensor's file PCS_ENV and in what it says now; nothing was sent")
+    if state["time"]["source"] == "host":
+        run.warn(HOST_CLOCK)
+    if args.dry_run:
+        raise Stop("changes", f"would change {', '.join(out['changed'])}: "
+                   + ("write the sensor's file PCS_ENV and restart it" if in_file else "restart the sensor, whose file PCS_ENV already says so"))
+    if args.verify_timeout < RESTART:
+        raise Stop("refused", f"the sensor has to restart, which takes up to {RESTART:g} s, and --verify-timeout is {args.verify_timeout:g} s: "
+                   "it could not be verified, or put back; nothing was sent")
+    up, content = uptime(reader, ip), edit_pcs_env(original, wanted)
+    if [parse_pcs_env(content)[name] for name in wanted] != [str(value) for value in wanted.values()]:
+        raise RuntimeError("the changed PCS_ENV does not say what was asked for; nothing was sent")
+    writer = Writer(run)
+    if in_file:
+        # Said before anything is sent, whatever comes: the host's record keeps a step's warnings, not its `before`.
+        run.warn(f"the sensor's file PCS_ENV had, before this: {'; '.join(kept['lines'])}")
+        send_pcs_env(run, reader, writer, original, content)
+    writer.reboot(ip)
+    out["reboot"] = "sent"
+
+    def as_asked(now: dict) -> bool:
+        return not differing("dest", wanted, now["dest"]) and reader.pcs_env(ip, POLL_TIMEOUT) == content
+
+    after, restarted, good = after_restart(run, reader, identity["serial"], up, deadline, as_asked)
+    out["after"], out["verified"], out["answers_at"] = public(after), bool(good), ip if after is not None else None
+    if good:
+        if not restarted:
+            run.warn("the sensor says the new destination, and its restart was not seen")
+        raise Stop("set", f"{', '.join(out['changed'])} set in the sensor's file PCS_ENV and read back after a restart")
+    says = f"{after['dest']['ip']}, data port {after['dest']['data_port']}" if after is not None else ""
+    if good is None:
+        raise Stop("unverified", f"the sensor was told to restart{' with the new file PCS_ENV' if in_file else ''} and "
+                   + (f"says {says}" if after is not None else "does not answer") + f" after {args.verify_timeout:g} s; read it again with "
+                   "get-net in a minute")
+    if not in_file:
+        raise Stop("failed", f"the sensor's file PCS_ENV already had the destination asked for; it was restarted and says {says}")
+    writer.put_pcs_env(ip, original)
+    if file_now(reader, ip) != original:
+        raise Stop("failed", f"the sensor restarted and says {says}, not what was asked for, and its file PCS_ENV could not be put back: "
+                   "it still has the new one; what it had is in the warnings")
+    up = uptime_or_none(reader, ip)
+    writer.reboot(ip)
+    after, restarted, _ = after_restart(run, reader, identity["serial"], up, deadline, lambda now: True)
+    out["after"], out["answers_at"] = public(after) if restarted else None, ip if after is not None and restarted else None
+    raise Stop("failed", f"the sensor restarted and said {says}, not what was asked for; the file PCS_ENV it had was put back, read back, and "
+               + ("the sensor restarted with it" if out["answers_at"] else "the sensor told to restart; it was not seen back yet"))
+
+
+def uptime_or_none(reader: Reader, ip: str):
+    try:
+        return uptime(reader, ip)
+    except NoAnswer:
+        return None
+
+
+def send_pcs_env(run: Run, reader: Reader, writer: Writer, original: bytes, content: bytes) -> None:
+    """Send `content` and read it back: returns only when the sensor has exactly that. Ends the run
+    otherwise, with no restart, and with the file it had when that can be done."""
+    ip, out = run.args.ip, run.out
+    reply = writer.put_pcs_env(ip, content)
+    now = file_now(reader, ip)
+    if now == content:
+        return
+    out["verified"] = False
+    if now is None:
+        raise Stop("unverified", "the file PCS_ENV was sent and could not be read back; the sensor was not restarted and sends as before "
+                   "until it is; what the file had is in the warnings")
+    if now == original and reply[:4] == INVALID.encode()[:4]:
+        out.pop("_wrote")  # it does not know the command: nothing was changed
+        out["changed"] = []
+        whole(run, "dest", [("dest", f"the sensor does not take {FILE_WRITE}, which its maker's tool sends")])
+    if now != original:
+        writer.put_pcs_env(ip, original)
+        if file_now(reader, ip) != original:
+            raise Stop("failed", "the sensor's file PCS_ENV is not what was sent, and what it had could not be put back; it was not "
+                       "restarted: put the file right before it is; what it had is in the warnings")
+    out["after"], out["answers_at"] = out["before"], ip
+    raise Stop("failed", "the sensor did not keep the file PCS_ENV that was sent"
+               + ("" if now == original else "; the one it had was put back") + "; it was not restarted and sends as before")
 
 
 def net_differs(wanted: dict, have: dict) -> list:
@@ -1154,6 +1455,12 @@ def run_get_hv_table(argv: list, sessions: Sessions, stdout=None) -> int:
 HANDLERS = {"probe": probe, "get-net": get_net, "set-net": set_net, "set-dest": set_dest, "set-ptp": set_ptp}
 
 
+def own_defaults(parser: argparse.ArgumentParser, command: str) -> None:
+    """set-dest restarts the sensor, which takes longer than the interface's 60 s."""
+    if command == "set-dest":
+        parser.set_defaults(verify_timeout=DEST_TIMEOUT)
+
+
 def main(argv=None, stdout=None) -> int:
     words = list(sys.argv[1:] if argv is None else argv)
     sessions = Sessions(("command",), ("http",))
@@ -1161,7 +1468,7 @@ def main(argv=None, stdout=None) -> int:
         return run_set_time(words[1:], sessions, stdout)
     if words[:1] == ["get-hv-table"]:
         return run_get_hv_table(words[1:], sessions, stdout)
-    return run_tool(words, VENDOR, sessions, HANDLERS, None, stdout)
+    return run_tool(words, VENDOR, sessions, HANDLERS, own_defaults, stdout)
 
 
 if __name__ == "__main__":
