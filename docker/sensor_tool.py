@@ -1006,7 +1006,10 @@ def set_dest(run: Run) -> None:
     out["reboot"] = "sent"
 
     def as_asked(now: dict) -> bool:
-        return not differing("dest", wanted, now["dest"]) and reader.pcs_env(ip, POLL_TIMEOUT) == content
+        try:
+            return not differing("dest", wanted, now["dest"]) and reader.pcs_env(ip, POLL_TIMEOUT) == content
+        except NoFile:  # a sensor that still boots may answer the file command with a text: look again
+            return False
 
     after, restarted, good = after_restart(run, reader, identity["serial"], up, deadline, as_asked)
     out["after"], out["verified"], out["answers_at"] = public(after), bool(good), ip if after is not None else None

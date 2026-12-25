@@ -458,6 +458,22 @@ def test_a_sensor_still_answering_before_it_goes_down_is_not_judged(monkeypatch)
         assert fake.uploads == [ENV_NEW] and fake.restarts == 1
 
 
+def test_a_sensor_that_gives_text_for_its_file_while_it_boots_is_asked_again(monkeypatch):
+    """The first answers after the restart may be a text such as "busy": the run ended there as unverified, with the new
+    file in place and nothing checked or put back."""
+    read, texts = sensor_tool.Reader.pcs_env, []
+
+    with with_env() as fake:
+        def busy(reader, ip, *wait):
+            if fake.restarts and len(texts) < 2:
+                texts.append(1)
+                raise sensor_tool.NoFile("it answers 'busy'")
+            return read(reader, ip, *wait)
+        monkeypatch.setattr(sensor_tool.Reader, "pcs_env", busy)
+        answer, _ = run(fake, "set-dest", "--ip", A, *DEST, expect="set")
+        assert len(texts) == 2 and answer["verified"] is True and fake.uploads == [ENV_NEW] and fake.restarts == 1
+
+
 def test_a_sensor_that_does_not_come_back_or_does_not_restart_is_unverified():
     with with_env(env_fault="stays-away") as fake:
         answer, status = run(fake, "set-dest", "--ip", A, *DEST, expect="unverified", verify="1")
