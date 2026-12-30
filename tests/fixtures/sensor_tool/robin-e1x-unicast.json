@@ -1,0 +1,11 @@
+{
+ "about": "The lab Robin E1X on 9 Dec 2026, before and after PCS_ENV was changed from multicast 239.1.1.1:9600 to unicast 172.168.1.100:9700 with the maker's tool and a restart: get_udp_ports_ip and get_status.",
+ "before": {
+  "udp_ports_ip": "9600,9600,9600,239.1.1.1,239.1.1.1,172.168.1.100",
+  "get_status": "time_config=1 up_time=110769444397 err=0x0 stream_status=2 stream_count=1 data_sent=0 count1=0\n\n"
+ },
+ "after": {
+  "udp_ports_ip": "9700,9700,9700,172.168.1.100,172.168.1.100",
+  "get_status": "time_config=1 up_time=3953212071 err=0x0 stream_status=2 stream_count=1 data_sent=0 count1=0\n\n"
+ }
+}
